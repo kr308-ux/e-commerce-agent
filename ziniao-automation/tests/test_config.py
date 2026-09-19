@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,6 +11,19 @@ from ziniao_automation.errors import ZiniaoConfigurationError
 
 
 class ZiniaoConfigurationTests(unittest.TestCase):
+    def test_memory_recycle_defaults_and_invalid_limits(self) -> None:
+        settings = ZiniaoSettings(
+            credentials=ZiniaoCredentials("company", "user", "password"),
+            client_path=Path("/Applications/ziniao.app"),
+        )
+        self.assertEqual(settings.browser_max_js_heap_mb, 700)
+        self.assertEqual(settings.browser_recycle_after_creators, 2)
+        for field in ("browser_max_js_heap_mb", "browser_recycle_after_creators"):
+            for value in (0, -1):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaises(ZiniaoConfigurationError):
+                        replace(settings, **{field: value}).validate()
+
     def test_credentials_repr_does_not_include_password(self) -> None:
         credentials = ZiniaoCredentials("company", "username", "private-password")
         self.assertNotIn("private-password", repr(credentials))

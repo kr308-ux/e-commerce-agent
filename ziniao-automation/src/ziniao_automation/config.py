@@ -73,6 +73,9 @@ class ZiniaoSettings:
     browser_home_timeout_seconds: float = 60.0
     browser_home_stable_seconds: float = 2.0
     browser_login_wait_seconds: float = 0.0
+    browser_max_js_heap_mb: int = 700
+    browser_recycle_after_creators: int = 2
+    browser_background_mode: bool = False
     browser_status_path: Path = (
         PROJECT_ROOT / "temporary" / "ziniao-browser-status.json"
     )
@@ -149,6 +152,16 @@ class ZiniaoSettings:
             browser_login_wait_seconds=float(
                 os.getenv("ZINIAO_BROWSER_LOGIN_WAIT_SECONDS", "0")
             ),
+            browser_max_js_heap_mb=int(
+                os.getenv("ZINIAO_BROWSER_MAX_JS_HEAP_MB", "700")
+            ),
+            browser_recycle_after_creators=int(
+                os.getenv("ZINIAO_BROWSER_RECYCLE_AFTER_CREATORS", "2")
+            ),
+            browser_background_mode=_boolean_from_env(
+                "ZINIAO_BROWSER_BACKGROUND_MODE",
+                False,
+            ),
             browser_status_path=browser_status_setting.resolve(),
         )
         settings.validate()
@@ -188,4 +201,12 @@ class ZiniaoSettings:
         if self.browser_login_wait_seconds < 0:
             raise ZiniaoConfigurationError(
                 "ZINIAO_BROWSER_LOGIN_WAIT_SECONDS 不能小于 0。"
+            )
+        if self.browser_max_js_heap_mb < 1:
+            raise ZiniaoConfigurationError(
+                "ZINIAO_BROWSER_MAX_JS_HEAP_MB 必须大于 0。"
+            )
+        if self.browser_recycle_after_creators < 1:
+            raise ZiniaoConfigurationError(
+                "ZINIAO_BROWSER_RECYCLE_AFTER_CREATORS 必须大于 0。"
             )

@@ -39,6 +39,9 @@ ZINIAO_BROWSER_HOME_TIMEOUT_SECONDS=60
 ZINIAO_BROWSER_HOME_STABLE_SECONDS=2
 # 0 表示登录/验证码页面可一直等待，正数表示最长等待秒数
 ZINIAO_BROWSER_LOGIN_WAIT_SECONDS=0
+ZINIAO_BROWSER_MAX_JS_HEAP_MB=700
+ZINIAO_BROWSER_RECYCLE_AFTER_CREATORS=2
+ZINIAO_BROWSER_BACKGROUND_MODE=false
 ZINIAO_BROWSER_STATUS_PATH=temporary/ziniao-browser-status.json
 ZINIAO_CONTACT_STORE_ID=
 ```
@@ -61,6 +64,28 @@ Django 统一启动脚本会在服务端进程启动后执行 `prepare_ziniao_br
 如果页面要求登录、验证码或其他人工验证，预启动命令会保持浏览器、端口和店铺锁并
 暂停后续 Worker 启动；用户直接在已打开的店铺浏览器完成验证后，首页验收会自动继续。
 `ZINIAO_BROWSER_LOGIN_WAIT_SECONDS=0` 表示一直等待，也可设置正数限制最长等待时间。
+
+Django 正式建联流程默认每处理 2 位达人，或页面 JS 堆达到 700 MiB 后，关闭当前
+店铺浏览器并清除会话缓存；下一位通过紫鸟接口自动建立新会话。内存采样失败也会
+触发提前回收。招呼语/邀请结果会先保存，回收不会重新执行已完成的发送；正常搜索
+无候选项仍按数量计入，不会单独触发重建。合作卡片阶段同样分为最多 2 位一批，
+批次结果保存后检查内存并回收。关闭旧浏览器失败会停止任务，并保留已完成结果。
+
+上述两个阈值均可通过 `.env` 调整为正整数。保护发生在达人或卡片批次之间，
+`JSHeapUsedSize` 不是进程 RSS，不能据此保证处理过程的标签页总内存始终小于 1 GB。
+`ZINIAO_BROWSER_BACKGROUND_MODE=true` 时，新建店铺窗口在查找达人页验收后只尝试
+最小化一次，复用会话时尊重用户的窗口状态。该保护由 Django 任务调度器执行，
+直接调用单个自动化 CLI/MCP 不会自动获得整批任务的计数保护。
+
+使用正式内存保护逻辑进行无发送验证：
+
+```bash
+.venv/bin/python web-ui/manage.py simulate_creator_memory \
+  --limit 12 --recycle-mode restart --recycle-after-creators 2
+```
+
+报告写入 `logs/YYYY-MM-DD/creator-memory-simulation-*.json`，包含每位达人前后
+JS 堆、DOM 指标、回收原因、旧端点关闭确认和重建后的内存。模拟不会写入真实建联结果。
 
 ## 命令
 

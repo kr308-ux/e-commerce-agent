@@ -20,6 +20,28 @@ from ziniao_automation.errors import ZiniaoWorkflowError
 
 
 class CreatorContactWorkflowTests(unittest.TestCase):
+    def test_window_switch_does_not_minimize_and_background_applies_once(self) -> None:
+        driver = Mock()
+        workflow = CreatorContactWorkflow(driver, background_mode=True)
+
+        workflow._switch_to_window("search-tab")
+        driver.minimize_window.assert_not_called()
+
+        workflow._keep_window_background()
+        workflow._switch_to_window("detail-tab")
+        workflow._keep_window_background()
+        driver.minimize_window.assert_called_once_with()
+
+    def test_failed_background_minimize_is_not_retried(self) -> None:
+        driver = Mock()
+        driver.minimize_window.side_effect = WebDriverException("unavailable")
+        workflow = CreatorContactWorkflow(driver, background_mode=True)
+
+        workflow._keep_window_background()
+        workflow._keep_window_background()
+
+        driver.minimize_window.assert_called_once_with()
+
     def test_every_click_waits_random_one_to_two_seconds(self) -> None:
         driver = Mock()
         element = Mock()
@@ -786,6 +808,49 @@ class CreatorContactWorkflowTests(unittest.TestCase):
             ],
             8,
         )
+
+    def test_cold_search_retries_once_and_keeps_exact_suggestion(self) -> None:
+        driver = Mock()
+        driver.current_url = "https://example.test/connection/creator"
+        search_input = Mock()
+        search_input.get_attribute.return_value = "creator"
+        suggestion = Mock()
+        suggestion.text = "creator"
+        row = Mock()
+        workflow = CreatorContactWorkflow(driver)
+        workflow._close_find_creators_obstruction = Mock(return_value={})
+        workflow._first_clickable = Mock(side_effect=[
+            search_input, ZiniaoWorkflowError("no suggestion yet"),
+            search_input, suggestion,
+        ])
+        workflow._click = Mock()
+        workflow._wait = Mock(side_effect=[True, True, row])
+
+        result = workflow.search_creator("@creator")
+
+        self.assertEqual(result.evidence["searchRetryCount"], 1)
+        self.assertEqual(search_input.send_keys.call_args_list.count(call("creator")), 2)
+        self.assertEqual(workflow._click.call_args_list[-1].args, (suggestion,))
+        self.assertEqual(workflow._first_clickable.call_count, 4)
+
+    def test_missing_suggestion_stops_after_two_read_only_attempts(self) -> None:
+        driver = Mock()
+        driver.current_url = "https://example.test/connection/creator"
+        search_input = Mock()
+        workflow = CreatorContactWorkflow(driver)
+        workflow._close_find_creators_obstruction = Mock(return_value={})
+        workflow._first_clickable = Mock(side_effect=[
+            search_input, ZiniaoWorkflowError("missing"),
+            search_input, ZiniaoWorkflowError("missing"),
+        ])
+        workflow._click = Mock()
+        workflow._wait = Mock(return_value=True)
+
+        with self.assertRaisesRegex(ZiniaoWorkflowError, "missing"):
+            workflow.search_creator("@creator")
+
+        self.assertEqual(workflow._click.call_args_list, [call(search_input)] * 2)
+        self.assertEqual(workflow._first_clickable.call_count, 4)
 
     def test_search_selects_all_with_platform_modifier(self) -> None:
         def run_search(platform_name: str):

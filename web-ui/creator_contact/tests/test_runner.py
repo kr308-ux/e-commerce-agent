@@ -13,7 +13,10 @@ from creator_contact.services.collaboration_sync import (
 import json
 import os
 import subprocess
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from types import SimpleNamespace
+
+from creator_contact.services.browser_memory_guard import BrowserMemoryGuardError
 
 from creator_contact.services.contact_runner import (
     CreatorContactRunner,
@@ -30,6 +33,107 @@ from .base import CreatorContactTestCase
 
 
 class ContactRunnerTests(CreatorContactTestCase):
+    def test_unavailable_creator_does_not_force_immediate_recycle(self):
+        task = self.create_contact_task(top_n=1)
+        freeze_task_targets(task)
+        guard = Mock()
+        guard.after_creator.return_value = {"strategy": "restart", "recycled": False}
+        with patch.object(SubprocessContactExecutor, "__call__", return_value={
+            "success": False, "skipCreator": True,
+            "errorMessage": "未出现精确同名候选项", "steps": [],
+        }):
+            runner = CreatorContactRunner(task)
+            runner.browser_memory_guard = guard
+            runner.run()
+        guard.after_creator.assert_called_once_with(
+            self.store_id, creator_count=1, force_recycle=False,
+        )
+        self.assertFalse(task.targets.get().message_sent)
+
+    def test_memory_recycle_continues_to_next_creator_without_resending(self):
+        task = self.create_contact_task(top_n=3)
+        freeze_task_targets(task)
+        visited = []
+        guard = Mock()
+        guard.after_creator.return_value = {"strategy": "restart", "recycled": True}
+
+        def invite(current_task, target):
+            visited.append(target.rank)
+            return self.invitation_executor(current_task, target)
+
+        with patch.object(SubprocessContactExecutor, "__call__", side_effect=invite):
+            runner = CreatorContactRunner(task, card_executor=self.accepted_card_executor)
+            runner.browser_memory_guard = guard
+            result = runner.run()
+
+        self.assertEqual(visited, [1, 2, 3])
+        self.assertEqual(result.status, CreatorContactTask.Status.SUCCESS)
+        self.assertEqual(guard.after_creator.call_count, 3)
+        self.assertTrue(all(t.result["browserMemoryGuard"]["recycled"] for t in task.targets.all()))
+
+    def test_recycle_failure_preserves_verified_result_and_stops_next_creator(self):
+        task = self.create_contact_task(top_n=2)
+        freeze_task_targets(task)
+        guard = Mock()
+        guard.after_creator.side_effect = BrowserMemoryGuardError("cannot stop browser")
+        with patch.object(SubprocessContactExecutor, "__call__", side_effect=self.invitation_executor) as execute:
+            runner = CreatorContactRunner(task, card_executor=self.accepted_card_executor)
+            runner.browser_memory_guard = guard
+            result = runner.run()
+
+        first, second = task.targets.order_by("rank")
+        self.assertEqual(execute.call_count, 1)
+        self.assertEqual(result.error_code, "BROWSER_MEMORY_RECYCLE_FAILED")
+        self.assertTrue(first.message_sent)
+        self.assertEqual(first.status, CreatorContactTarget.Status.INVITATION_COMPLETED)
+        self.assertEqual(second.status, CreatorContactTarget.Status.PENDING)
+        self.assertFalse(first.result["browserMemoryGuard"]["recycled"])
+
+    def test_production_cards_are_persisted_in_bounded_batches(self):
+        task = self.create_contact_task(top_n=3)
+        freeze_task_targets(task)
+        guard = Mock()
+        guard.settings = SimpleNamespace(browser_recycle_after_creators=2)
+        guard.processed_since_recycle = 0
+        guard.after_creator.return_value = {"strategy": "restart", "recycled": True}
+        batches = []
+
+        def cards(current_task, targets):
+            batches.append([target.rank for target in targets])
+            if len(batches) > 1:
+                self.assertEqual(task.targets.filter(card_sent=True).count(), 2)
+            return {t.pk: self.accepted_card_executor(current_task, t) for t in targets}
+
+        with patch.object(SubprocessCardExecutor, "run_many", side_effect=cards):
+            runner = CreatorContactRunner(task, executor=self.invitation_executor)
+            runner.browser_memory_guard = guard
+            result = runner.run()
+
+        self.assertEqual(batches, [[1, 2], [3]])
+        self.assertEqual(result.status, CreatorContactTask.Status.SUCCESS)
+        self.assertEqual(guard.after_creator.call_count, 2)
+
+    def test_card_recycle_failure_keeps_batch_results_and_stops_next_batch(self):
+        task = self.create_contact_task(top_n=3)
+        freeze_task_targets(task)
+        guard = Mock()
+        guard.settings = SimpleNamespace(browser_recycle_after_creators=2)
+        guard.processed_since_recycle = 0
+        guard.after_creator.side_effect = RuntimeError("cannot attach")
+
+        def cards(current_task, targets):
+            return {t.pk: self.accepted_card_executor(current_task, t) for t in targets}
+
+        with patch.object(SubprocessCardExecutor, "run_many", side_effect=cards) as execute:
+            runner = CreatorContactRunner(task, executor=self.invitation_executor)
+            runner.browser_memory_guard = guard
+            result = runner.run()
+
+        self.assertEqual(execute.call_count, 1)
+        self.assertEqual(result.error_code, "BROWSER_MEMORY_RECYCLE_FAILED")
+        self.assertEqual(task.targets.filter(card_sent=True).count(), 2)
+        self.assertEqual(task.targets.get(rank=3).status, CreatorContactTarget.Status.INVITATION_COMPLETED)
+
     @staticmethod
     def successful_executor(task, target):
         return {

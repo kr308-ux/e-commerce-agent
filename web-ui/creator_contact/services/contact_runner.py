@@ -25,6 +25,10 @@ from creator_contact.services.subprocess_control import (
     run_task_subprocess,
     task_cancellation_requested,
 )
+from creator_contact.services.browser_memory_guard import (
+    BrowserMemoryGuard,
+    BrowserMemoryGuardError,
+)
 from shared.runtime_commands import (
     automation_command,
     automation_environment,
@@ -1446,6 +1450,7 @@ class CreatorContactRunner:
         self.membership_executor = (
             membership_executor or SubprocessMembershipExecutor()
         )
+        self.browser_memory_guard: BrowserMemoryGuard | None = None
 
     def run(self) -> CreatorContactTask:
         self.task.refresh_from_db()
@@ -1526,6 +1531,20 @@ class CreatorContactRunner:
                         or "店铺浏览器连接阶段发生任务级错误。"
                     ),
                 )
+            if isinstance(self.executor, SubprocessContactExecutor):
+                try:
+                    self._guard_after_creator(
+                        target,
+                        force_recycle=(
+                            result.get("success") is not True
+                            and not _exact_creator_unavailable(result)
+                        ),
+                    )
+                except BrowserMemoryGuardError as error:
+                    return self._fail_task(
+                        "BROWSER_MEMORY_RECYCLE_FAILED",
+                        _redact(error),
+                    )
             if self._cancellation_requested():
                 return self._cancel_task()
 
@@ -1535,9 +1554,54 @@ class CreatorContactRunner:
             self._run_card_phase()
         except TaskCancellationRequested:
             return self._cancel_task()
+        except BrowserMemoryGuardError as error:
+            return self._fail_task("BROWSER_MEMORY_RECYCLE_FAILED", _redact(error))
         if self._cancellation_requested():
             return self._cancel_task()
         return self._finish_task()
+
+    def _browser_memory_guard(self) -> BrowserMemoryGuard:
+        if self.browser_memory_guard is None:
+            self.browser_memory_guard = BrowserMemoryGuard.from_runtime()
+        return self.browser_memory_guard
+
+    def _guard_after_creator(
+        self, target: CreatorContactTarget, *,
+        creator_count: int = 1, force_recycle: bool = False,
+        evidence_key: str = "browserMemoryGuard",
+    ) -> None:
+        try:
+            evidence = self._browser_memory_guard().after_creator(
+                self.task.store_id,
+                creator_count=creator_count,
+                force_recycle=force_recycle,
+            )
+        except Exception as error:
+            self._persist_browser_memory_guard(target, {
+                "enabled": True, "strategy": "restart", "recycled": False,
+                "errorType": type(error).__name__, "errorMessage": _redact(error),
+            }, evidence_key=evidence_key)
+            raise BrowserMemoryGuardError(_redact(error)) from error
+        self._persist_browser_memory_guard(target, evidence, evidence_key=evidence_key)
+
+    @staticmethod
+    def _persist_browser_memory_guard(
+        target: CreatorContactTarget,
+        evidence: dict[str, Any],
+        *, evidence_key: str = "browserMemoryGuard",
+    ) -> None:
+        with transaction.atomic():
+            locked = CreatorContactTarget.objects.select_for_update().get(
+                pk=target.pk
+            )
+            prior = (
+                locked.result if isinstance(locked.result, dict) else {}
+            )
+            locked.result = _json_safe(
+                {**prior, evidence_key: evidence}
+            )
+            locked.save(update_fields=["result"])
+        target.refresh_from_db()
 
     def _run_card_phase(self) -> None:
         targets = list(
@@ -1547,6 +1611,37 @@ class CreatorContactRunner:
         )
         if not targets:
             return
+        if not isinstance(self.card_executor, SubprocessCardExecutor):
+            self._run_card_batch(targets, completed_before=0, total=len(targets))
+            return
+
+        # Persist each bounded batch before releasing the browser. Completed
+        # invitations/cards are never replayed as part of memory recovery.
+        try:
+            guard = self._browser_memory_guard()
+        except Exception as error:
+            raise BrowserMemoryGuardError(_redact(error)) from error
+        completed = 0
+        while completed < len(targets):
+            if self._cancellation_requested():
+                raise TaskCancellationRequested()
+            batch_size = max(
+                1, guard.settings.browser_recycle_after_creators
+                - guard.processed_since_recycle,
+            )
+            batch = targets[completed:completed + batch_size]
+            self._run_card_batch(batch, completed_before=completed, total=len(targets))
+            self._guard_after_creator(
+                batch[-1], creator_count=len(batch),
+                force_recycle=any(not target.card_sent for target in batch),
+                evidence_key="cardBrowserMemoryGuard",
+            )
+            completed += len(batch)
+
+    def _run_card_batch(
+        self, targets: list[CreatorContactTarget], *,
+        completed_before: int, total: int,
+    ) -> None:
         self.task.current_step = (
             f"批量发送 {len(targets)} 位达人的定向合作卡片"
         )
@@ -1598,7 +1693,7 @@ class CreatorContactRunner:
             self._persist_card_result(target, result)
             self.task.progress = min(
                 99,
-                70 + int(index / max(len(targets), 1) * 29),
+                70 + int((completed_before + index) / max(total, 1) * 29),
             )
             self.task.current_step = target.current_step
             self.task.save(

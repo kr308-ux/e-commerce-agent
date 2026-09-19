@@ -954,6 +954,11 @@ class ContactAutomationState:
                 task_id=self.task_id,
                 session_id=self.session_id,
             ),
+            maximize_window=not settings.browser_background_mode,
+            background_mode=(
+                settings.browser_background_mode
+                and connection.connection_mode == "started"
+            ),
         )
         return {
             "connected": True,
