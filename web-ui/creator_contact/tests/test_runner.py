@@ -89,7 +89,7 @@ class ContactRunnerTests(CreatorContactTestCase):
         self.assertEqual(second.status, CreatorContactTarget.Status.PENDING)
         self.assertFalse(first.result["browserMemoryGuard"]["recycled"])
 
-    def test_production_cards_are_persisted_in_bounded_batches(self):
+    def test_single_project_stream_persists_before_next_creator(self):
         task = self.create_contact_task(top_n=3)
         freeze_task_targets(task)
         guard = Mock()
@@ -98,39 +98,37 @@ class ContactRunnerTests(CreatorContactTestCase):
         guard.after_creator.return_value = {"strategy": "restart", "recycled": True}
         batches = []
 
-        def cards(current_task, targets):
+        def cards(current_task, targets, *, on_result):
             batches.append([target.rank for target in targets])
-            if len(batches) > 1:
-                self.assertEqual(task.targets.filter(card_sent=True).count(), 2)
-            return {t.pk: self.accepted_card_executor(current_task, t) for t in targets}
+            for index, target in enumerate(targets):
+                self.assertEqual(task.targets.filter(card_sent=True).count(), index)
+                on_result(dict(creator=target.normalized_handle, deliveryStarted=True))
+                self.assertEqual(task.targets.get(pk=target.pk).error_code, "DELIVERY_IN_PROGRESS")
+                on_result(dict(self.accepted_card_executor(current_task, target),
+                               creator=target.normalized_handle))
+            return {}
 
         with patch.object(SubprocessCardExecutor, "run_many", side_effect=cards):
             runner = CreatorContactRunner(task, executor=self.invitation_executor)
             runner.browser_memory_guard = guard
             result = runner.run()
 
-        self.assertEqual(batches, [[1, 2], [3]])
+        self.assertEqual(batches, [[1, 2, 3]])
         self.assertEqual(result.status, CreatorContactTask.Status.SUCCESS)
-        self.assertEqual(guard.after_creator.call_count, 2)
+        guard.after_creator.assert_not_called()
 
-    def test_card_recycle_failure_keeps_batch_results_and_stops_next_batch(self):
+    def test_stream_failure_keeps_saved_results(self):
         task = self.create_contact_task(top_n=3)
         freeze_task_targets(task)
-        guard = Mock()
-        guard.settings = SimpleNamespace(browser_recycle_after_creators=2)
-        guard.processed_since_recycle = 0
-        guard.after_creator.side_effect = RuntimeError("cannot attach")
-
-        def cards(current_task, targets):
-            return {t.pk: self.accepted_card_executor(current_task, t) for t in targets}
+        def cards(current_task, targets, *, on_result):
+            for target in targets[:2]:
+                on_result(dict(self.accepted_card_executor(current_task, target),
+                               creator=target.normalized_handle))
+            raise RuntimeError("lost connection")
 
         with patch.object(SubprocessCardExecutor, "run_many", side_effect=cards) as execute:
-            runner = CreatorContactRunner(task, executor=self.invitation_executor)
-            runner.browser_memory_guard = guard
-            result = runner.run()
-
+            CreatorContactRunner(task, executor=self.invitation_executor).run()
         self.assertEqual(execute.call_count, 1)
-        self.assertEqual(result.error_code, "BROWSER_MEMORY_RECYCLE_FAILED")
         self.assertEqual(task.targets.filter(card_sent=True).count(), 2)
         self.assertEqual(task.targets.get(rank=3).status, CreatorContactTarget.Status.INVITATION_COMPLETED)
 
@@ -222,6 +220,61 @@ class ContactRunnerTests(CreatorContactTestCase):
             "steps": [],
         }
 
+    def test_missing_toast_requires_matching_project_and_handle(self):
+        task = self.create_contact_task(top_n=3)
+        freeze_task_targets(task)
+        task.targets.update(
+            status=CreatorContactTarget.Status.REVIEW_REQUIRED,
+            result={"listInvitation": True},
+            invitation_group_id=task.invitation_id_snapshot,
+            error_message="未取得平台邀请成功提示，请核实项目成员。",
+        )
+        membership = Mock()
+        membership.run_many.return_value = {
+            target.pk: dict(
+                success=True, projectMembershipVerified=True,
+                acceptedCreatorsPageVisible=True, invitationCompleted=True,
+                invitationGroupId="wrong" if target.rank == 2 else task.invitation_id_snapshot,
+                creator="wrong" if target.rank == 3 else target.normalized_handle,
+            ) for target in task.targets.all()
+        }
+        runner = CreatorContactRunner(task)
+        for target in task.targets.all():
+            runner._save_delivery(target, dict(membership.run_many.return_value[target.pk], success=False))
+        self.assertEqual(list(task.targets.order_by("rank").values_list("status", flat=True)),
+                         ["INVITATION_COMPLETED", "REVIEW_REQUIRED", "REVIEW_REQUIRED"])
+        self.assertFalse(task.targets.filter(message_sent=True).exists())
+
+    def test_list_invitation_before_card_and_greeting(self):
+        task = self.create_contact_task(top_n=2)
+        freeze_task_targets(task)
+        order = []
+        def invite(t, target):
+            order.append(("invite", target.rank))
+            return dict(success=True, listInvitation=True, invitationCreated=True,
+                        invitationCompleted=True, invitationButtonClicked=True,
+                        invitationSubmissionConfirmed=True, invitationGroupId=t.invitation_id_snapshot)
+        def deliver(t, target):
+            self.assertFalse(target.message_sent)
+            order.append(("deliver", target.rank))
+            return dict(self.accepted_card_executor(t, target), messageSent=True)
+        result = CreatorContactRunner(task, executor=invite, card_executor=deliver).run()
+        self.assertEqual(order, [("invite", 1), ("invite", 2), ("deliver", 1), ("deliver", 2)])
+        self.assertEqual(result.status, CreatorContactTask.Status.SUCCESS)
+        self.assertTrue(all(t.message_sent and t.card_sent for t in task.targets.all()))
+
+    def test_expired_session_ends_task_without_waiting(self):
+        task = self.create_contact_task(top_n=2)
+        freeze_task_targets(task)
+        send = Mock()
+        with patch("creator_contact.services.contact_runner.browser_readiness",
+                   return_value={"ready":False,"status":"waiting_for_login"}) as check:
+            result = CreatorContactRunner(task, executor=send, monitor_browser=True).run()
+        check.assert_called_once()
+        send.assert_not_called()
+        self.assertEqual(result.status, CreatorContactTask.Status.FAILED)
+        self.assertEqual(task.targets.filter(status="PENDING").count(), 2)
+
     def test_invitation_then_card_runs_for_every_target(self):
         task = self.create_contact_task(top_n=3)
         freeze_task_targets(task)
@@ -264,6 +317,29 @@ class ContactRunnerTests(CreatorContactTestCase):
         )
         self.assertEqual(result.final_summary["cardSentCount"], 3)
         self.assertEqual(result.final_summary["cardPendingCount"], 0)
+
+    def test_conflict_skips_only_one_and_finishes_invites_before_cards(self):
+        task = self.create_contact_task(top_n=3)
+        freeze_task_targets(task)
+        events = []
+
+        def invite(current_task, target):
+            events.append(("invite", target.rank))
+            if target.rank == 2:
+                return dict(success=False, skipCreator=True, listInvitation=True,
+                            conflictDialogsClosed=True, errorCode="INVITATION_CONFLICT")
+            return self.invitation_executor(current_task, target)
+
+        def cards(current_task, targets):
+            events.append(("cards", [t.rank for t in targets]))
+            return {t.pk: self.accepted_card_executor(current_task, t) for t in targets}
+
+        CreatorContactRunner(task, executor=invite, card_executor=Mock(run_many=cards)).run()
+        self.assertEqual(events, [("invite", 1), ("invite", 2), ("invite", 3),
+                                  ("cards", [1, 3])])
+        skipped = task.targets.get(rank=2)
+        self.assertEqual(skipped.status, CreatorContactTarget.Status.SKIPPED)
+        self.assertFalse(skipped.message_sent or skipped.card_sent or skipped.invitation_created)
 
     def test_card_batch_executor_is_called_once_for_all_targets(self):
         task = self.create_contact_task(top_n=3)
@@ -642,7 +718,7 @@ class ContactRunnerTests(CreatorContactTestCase):
         ).run()
         target = task.targets.get()
 
-        self.assertEqual(result.status, CreatorContactTask.Status.SUCCESS)
+        self.assertEqual(result.status, CreatorContactTask.Status.FAILED)
         self.assertEqual(target.status, CreatorContactTarget.Status.SKIPPED)
         self.assertEqual(
             target.error_code,
@@ -933,7 +1009,6 @@ class ContactRunnerTests(CreatorContactTestCase):
         with patch.dict(
             os.environ,
             {
-                "DEEPSEEK_API_KEY": "test-key",
                 "ZINIAO_COMPANY": "test-company",
                 "ZINIAO_USERNAME": "test-user",
                 "ZINIAO_PASSWORD": "test-password",
@@ -962,10 +1037,7 @@ class ContactRunnerTests(CreatorContactTestCase):
             command[command.index("--invitation-group-id") + 1],
             task.invitation_id_snapshot,
         )
-        self.assertEqual(
-            command[command.index("--model") + 1],
-            task.model_name,
-        )
+        self.assertNotIn("--model", command)
         self.assertNotIn("--confirm-send-card", command)
         self.assertEqual(command[command.index("--through-step") + 1], "11")
         self.assertTrue(result["invitationCompleted"])

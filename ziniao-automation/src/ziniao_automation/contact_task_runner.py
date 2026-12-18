@@ -7,10 +7,8 @@ import base64
 import hashlib
 import json
 import os
-import sys
 import time
 import uuid
-from pathlib import Path
 from typing import Any
 
 from shared.logger import JsonlAuditLogger, project_log_root
@@ -22,7 +20,6 @@ from .mcp_server import ContactAutomationState
 
 
 DEFAULT_INVITATION_NAME = "金色拉链+短裤13"
-DEFAULT_FALLBACK_MODEL = "deepseek/deepseek-v4-flash"
 
 
 def normalize_greeting_message(value: object) -> str:
@@ -41,6 +38,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--store-id", required=True)
     parser.add_argument("--creator", required=True)
     parser.add_argument("--creator-id")
+    parser.add_argument("--list-invite", action="store_true")
     parser.add_argument(
         "--invitation-name",
         default=DEFAULT_INVITATION_NAME,
@@ -60,14 +58,6 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--confirm-send-greeting", action="store_true")
     parser.add_argument("--confirm-send-invitation", action="store_true")
     parser.add_argument("--task-id", default="ziniao-contact-debug")
-    parser.add_argument(
-        "--model",
-        default=os.getenv(
-            "DOM_FALLBACK_MODEL",
-            DEFAULT_FALLBACK_MODEL,
-        ),
-        help="仅在 DOM/定位失败时使用的 DeepSeek 模型",
-    )
     return parser
 
 
@@ -222,6 +212,11 @@ def _calls(arguments: argparse.Namespace) -> list[tuple[str, dict[str, Any]]]:
 
 def main(argv: list[str] | None = None) -> int:
     arguments = _parser().parse_args(argv)
+    if arguments.list_invite:
+        from .actions.list_invitation import run_invitation
+        result = run_invitation(arguments)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result["success"] else 1
     session_id = f"direct_{uuid.uuid4().hex}"
     project_root = APP_HOME
     audit_logger = JsonlAuditLogger(
@@ -279,7 +274,6 @@ def main(argv: list[str] | None = None) -> int:
             "ZINIAO_EXPECTED_GREETING_SHA256": hashlib.sha256(
                 greeting.encode("utf-8")
             ).hexdigest(),
-            "DOM_FALLBACK_MODEL": arguments.model,
             "ZINIAO_TASK_ID": arguments.task_id,
             "ZINIAO_RUN_SESSION_ID": session_id,
         }

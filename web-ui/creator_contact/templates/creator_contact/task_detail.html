@@ -93,7 +93,7 @@
         </article>
         <article class="contact-config-card">
             <span>Execution</span>
-            <strong>{{ contact_task.model_name }}</strong>
+            <strong>本地规则执行</strong>
             <small>{{ targets|length }} 位已冻结目标达人</small>
         </article>
     </section>
@@ -141,7 +141,6 @@
                 <div><dt>失败</dt><dd>{{ contact_task.final_summary.failedCount|default:"0" }}</dd></div>
                 <div><dt>需人工复核</dt><dd>{{ contact_task.final_summary.reviewRequiredCount|default:"0" }}</dd></div>
                 <div><dt>跳过</dt><dd>{{ contact_task.final_summary.skippedCount|default:"0" }}</dd></div>
-                <div><dt>执行 Session</dt><dd class="mono-small">{{ contact_task.opencode_session_id|default:"—" }}</dd></div>
             </dl>
         </article>
     </section>
@@ -203,13 +202,13 @@
                         <td class="mono-small">{{ target.chat_creator_id|default:"执行时发现" }}</td>
                         <td>
                             <div class="target-delivery-state">
-                                <span class="{% if target.message_sent %}is-complete{% endif %}">招呼语</span>
-                                <span class="{% if target.invitation_created %}is-complete{% endif %}">邀请按钮</span>
+                                <span class="{% if target.invitation_created %}is-complete{% endif %}">合作邀请</span>
                                 <span class="{% if target.result.projectMembershipVerified %}is-complete{% endif %}">项目达人</span>
                                 <span class="{% if target.final_send_verified %}is-complete{% endif %}">合作卡片</span>
+                                <span class="{% if target.message_sent %}is-complete{% endif %}">招呼语</span>
                             </div>
                             {% if target.status == "INVITATION_COMPLETED" %}
-                            <small class="block-muted">邀请已完成，等待/重试批量卡片阶段</small>
+                            <small class="block-muted">邀请已确认，等待发送合作卡片和招呼语</small>
                             {% elif target.status == "REVIEW_REQUIRED" %}
                             <small class="target-error">已检测到写入证据，禁止自动重试，请人工复核</small>
                             {% endif %}

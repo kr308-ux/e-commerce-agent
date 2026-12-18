@@ -11,7 +11,7 @@ from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any
 from urllib.parse import urlparse
 
 from selenium.common.exceptions import StaleElementReferenceException
@@ -21,8 +21,7 @@ from selenium.webdriver.remote.webelement import WebElement
 
 
 MAX_PERSISTED_RECIPES = 3
-MAX_MODEL_CANDIDATES = 12
-MIN_MODEL_CONFIDENCE = 0.65
+MAX_CANDIDATES = 12
 
 
 @dataclass(frozen=True)
@@ -67,7 +66,7 @@ class ElementCandidate:
     fingerprint: dict[str, Any] = field(default_factory=dict)
     local_score: float = 0
 
-    def to_model_dict(self) -> dict[str, Any]:
+    def to_snapshot_dict(self) -> dict[str, Any]:
         return {
             "candidateId": self.candidate_id,
             "source": self.source,
@@ -79,19 +78,10 @@ class ElementCandidate:
         }
 
 
-@dataclass(frozen=True)
-class CandidateSelection:
-    decision: str
-    candidate_id: str = ""
-    confidence: float = 0
-    reason: str = ""
-
-
 @dataclass
 class AdaptiveLocateResult:
     element: WebElement | None
     event: dict[str, Any]
-    pending_recipes: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -103,17 +93,6 @@ class PersistedLocatorAttempt:
     recipes: tuple[LocatorRecipe, ...]
     attempted_locator_ids: list[str] = field(default_factory=list)
     completed: bool = False
-
-
-CandidateSelector = Callable[
-    [
-        str,
-        str,
-        str,
-        Sequence[ElementCandidate],
-    ],
-    CandidateSelection | None,
-]
 
 
 def _now_iso() -> str:
@@ -479,7 +458,7 @@ def collect_ax_candidates(
     driver: WebDriver,
     *,
     purpose: str,
-    limit: int = MAX_MODEL_CANDIDATES,
+    limit: int = MAX_CANDIDATES,
 ) -> tuple[str, list[ElementCandidate]]:
     try:
         frame_payload = driver.execute_cdp_cmd("Page.getFrameTree", {})
@@ -582,7 +561,7 @@ def collect_ax_candidates(
     ]
     digest = hashlib.sha256(
         json.dumps(
-            [candidate.to_model_dict() for candidate in selected],
+            [candidate.to_snapshot_dict() for candidate in selected],
             ensure_ascii=False,
             sort_keys=True,
         ).encode("utf-8")
@@ -594,7 +573,7 @@ def collect_dom_candidates(
     snapshot: dict[str, Any],
     *,
     purpose: str,
-    limit: int = MAX_MODEL_CANDIDATES,
+    limit: int = MAX_CANDIDATES,
 ) -> tuple[str, list[ElementCandidate]]:
     ranked: list[ElementCandidate] = []
     for raw in snapshot.get("elements") or []:
@@ -677,7 +656,7 @@ def collect_dom_candidates(
     ]
     digest = hashlib.sha256(
         json.dumps(
-            [candidate.to_model_dict() for candidate in selected],
+            [candidate.to_snapshot_dict() for candidate in selected],
             ensure_ascii=False,
             sort_keys=True,
         ).encode("utf-8")
@@ -921,16 +900,13 @@ def synthesize_recipes(
 
 
 class AdaptiveLocatorEngine:
-    """Try learned recipes, then AX candidates, then scoped DOM candidates."""
+    """Probe cached recipes with local browser checks."""
 
     def __init__(
         self,
         store: AdaptiveLocatorStore,
-        *,
-        max_candidates: int = MAX_MODEL_CANDIDATES,
     ) -> None:
         self.store = store
-        self.max_candidates = max(1, int(max_candidates))
 
     def begin_persisted_attempt(
         self,
@@ -962,7 +938,6 @@ class AdaptiveLocatorEngine:
             "pageKey": attempt.page_key,
             "targetKey": attempt.target_key,
             "attemptedSelectorCount": attempt.attempted_selector_count,
-            "modelUsed": False,
         }
         if attempt.completed:
             event.update(
@@ -1026,7 +1001,6 @@ class AdaptiveLocatorEngine:
             "status": "persisted_timeout_finalized",
             "structuralFailureLocatorIds": recorded,
             "structuralFailureCount": len(recorded),
-            "modelUsed": False,
         }
 
     def locate_persisted(
@@ -1043,166 +1017,3 @@ class AdaptiveLocatorEngine:
             attempted_selector_count=attempted_selector_count,
         )
         return self.probe_persisted(driver, attempt)
-
-    def locate(
-        self,
-        driver: WebDriver,
-        *,
-        purpose: str,
-        attempted_selectors: Iterable[tuple[str, str]],
-        dom_snapshot: Callable[[], dict[str, Any]],
-        select_candidate: CandidateSelector,
-        include_persisted: bool = True,
-    ) -> AdaptiveLocateResult:
-        selector_list = tuple(attempted_selectors)
-        current_page = page_key(driver.current_url)
-        current_target = target_key(purpose)
-        event: dict[str, Any] = {
-            "kind": "adaptive_locator",
-            "purpose": purpose,
-            "pageKey": current_page,
-            "targetKey": current_target,
-            "attemptedSelectorCount": len(selector_list),
-            "modelUsed": False,
-        }
-        if include_persisted:
-            persisted = self.locate_persisted(
-                driver,
-                purpose=purpose,
-                attempted_selector_count=len(selector_list),
-            )
-            if persisted.element is not None:
-                return persisted
-            event = dict(persisted.event)
-        attempts: list[dict[str, Any]] = []
-        saw_candidates = False
-        last_status = "no_local_candidates"
-        for source in ("ax", "dom"):
-            if source == "ax":
-                snapshot_id, candidates = collect_ax_candidates(
-                    driver,
-                    purpose=purpose,
-                    limit=self.max_candidates,
-                )
-            else:
-                snapshot_id, candidates = collect_dom_candidates(
-                    dom_snapshot(),
-                    purpose=purpose,
-                    limit=self.max_candidates,
-                )
-            attempt: dict[str, Any] = {
-                "snapshotId": snapshot_id,
-                "candidateSource": source,
-                "candidateCount": len(candidates),
-                "candidates": [
-                    candidate.to_model_dict()
-                    for candidate in candidates
-                ],
-            }
-            attempts.append(attempt)
-            if not candidates:
-                attempt["status"] = "no_local_candidates"
-                continue
-            saw_candidates = True
-            selection = select_candidate(
-                snapshot_id,
-                purpose,
-                current_page,
-                candidates,
-            )
-            if selection is None or selection.decision != "select":
-                last_status = "model_stopped"
-                attempt.update(
-                    {
-                        "status": last_status,
-                        "decision": (
-                            selection.decision if selection else "stop"
-                        ),
-                        "reason": (
-                            selection.reason if selection else ""
-                        ),
-                    }
-                )
-                continue
-            if selection.confidence < MIN_MODEL_CONFIDENCE:
-                last_status = "low_confidence"
-                attempt.update(
-                    {
-                        "status": last_status,
-                        "decision": selection.decision,
-                        "reason": selection.reason,
-                        "confidence": selection.confidence,
-                    }
-                )
-                continue
-            by_id = {
-                candidate.candidate_id: candidate
-                for candidate in candidates
-            }
-            selected = by_id.get(selection.candidate_id)
-            if selected is None:
-                last_status = "invalid_candidate_id"
-                attempt.update(
-                    {
-                        "status": last_status,
-                        "selectedCandidateId": selection.candidate_id,
-                    }
-                )
-                continue
-            element = resolve_candidate(driver, selected)
-            if element is None:
-                last_status = "selected_candidate_stale"
-                attempt.update(
-                    {
-                        "status": last_status,
-                        "selectedCandidateId": selected.candidate_id,
-                    }
-                )
-                continue
-            pending = synthesize_recipes(
-                driver,
-                element,
-                page=current_page,
-                target=current_target,
-                source=f"{source}_candidate",
-                confidence=selection.confidence,
-            )
-            attempt.update(
-                {
-                    "status": "candidate_validated",
-                    "decision": selection.decision,
-                    "reason": selection.reason,
-                    "confidence": selection.confidence,
-                    "selectedCandidateId": selected.candidate_id,
-                    "pendingRecipeCount": len(pending),
-                }
-            )
-            event.update(
-                {
-                    "status": "candidate_validated",
-                    "snapshotId": snapshot_id,
-                    "candidateSource": source,
-                    "candidateCount": len(candidates),
-                    "selectedCandidateId": selected.candidate_id,
-                    "confidence": selection.confidence,
-                    "modelUsed": True,
-                    "attempts": attempts,
-                }
-            )
-            return AdaptiveLocateResult(
-                element=element,
-                event=event,
-                pending_recipes=pending,
-            )
-        event.update(
-            {
-                "status": (
-                    last_status
-                    if saw_candidates
-                    else "no_local_candidates"
-                ),
-                "modelUsed": saw_candidates,
-                "attempts": attempts,
-            }
-        )
-        return AdaptiveLocateResult(element=None, event=event)

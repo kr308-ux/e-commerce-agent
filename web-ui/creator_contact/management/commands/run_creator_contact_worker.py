@@ -144,7 +144,7 @@ class Command(BaseCommand):
                     continue
 
                 self.stdout.write(f"开始达人联系任务 {task.pk}")
-                result = CreatorContactRunner(task).run()
+                result = CreatorContactRunner(task, monitor_browser=options["server_mode"]).run()
                 self.stdout.write(
                     f"任务 {result.pk} 完成，状态：{result.status}"
                 )

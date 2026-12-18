@@ -22,6 +22,7 @@ from shared.processes import (
 from shared.runtime_commands import django_command, runtime_cwd
 from shared.windows_job import WindowsKillOnCloseJob
 from creator_contact.services.worker_runtime import worker_endpoint_ready
+from creator_contact.services.browser_status import browser_readiness
 from mailing.services.worker_runtime import email_worker_endpoint_ready
 
 
@@ -70,6 +71,9 @@ class Command(BaseCommand):
         if not lock.acquire():
             raise CommandError("系统已经启动，请不要重复打开。")
 
+        recovery = None
+        next_probe = 0.0
+        misses = 0
         stop_event = threading.Event()
         previous_handlers: dict[int, object] = {}
 
@@ -149,6 +153,26 @@ class Command(BaseCommand):
 
             while not stop_event.wait(0.5):
                 now = time.monotonic()
+                if not options["skip_browser_prepare"] and now >= next_probe:
+                    next_probe = now + 10
+                    if recovery is not None and recovery.poll() is not None:
+                        recovery = None
+                    if recovery is None:
+                        state = browser_readiness(settings.ZINIAO_CONTACT_STORE_ID)
+                        if state["status"] in {"disconnected", "unavailable", "error"}:
+                            misses += 1
+                        else:
+                            misses = 0
+                        if misses >= 3:
+                            misses = 0
+                            self.stderr.write("紫鸟连续三次未就绪，尝试重新连接店铺。")
+                            try:
+                                recovery = subprocess.Popen(
+                                    django_command("prepare_ziniao_browser"),
+                                    cwd=runtime_cwd(), **new_process_group_kwargs(),
+                                )
+                            except OSError as error:
+                                self.stderr.write(f"启动紫鸟恢复进程失败：{error}")
                 for service in services:
                     process = service.process
                     if process is not None and process.poll() is None:
@@ -186,6 +210,8 @@ class Command(BaseCommand):
             stop_event.set()
         finally:
             self.stdout.write("正在安全停止所有服务。")
+            if recovery is not None and recovery.poll() is None:
+                terminate_process_tree(recovery)
             for service in reversed(services):
                 if service.process is not None:
                     terminate_process_tree(service.process)

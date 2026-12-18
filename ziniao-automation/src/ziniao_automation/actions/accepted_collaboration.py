@@ -19,47 +19,14 @@ from .creator_contact import CreatorContactWorkflow, WorkflowStepResult
 
 
 CHAT_DRAWER_CLOSE_SELECTORS = (
-    (
-        By.CSS_SELECTOR,
-        (
-            "body > div:nth-child(14) > div > div > div > "
-            "div.px-16.py-8.flex.items-center.justify-between."
-            "box-border.rounded-t-8.w-full > div:nth-child(2) > "
-            "button.core-btn.core-btn-text.core-btn-size-small."
-            "core-btn-shape-square.core-btn-icon-only."
-            "pulse-button.pulse-button-size-small.ml-8."
-            "core-btn-primary-text"
-        ),
-    ),
-    (
-        By.CSS_SELECTOR,
-        (
-            "div.px-16.py-8.flex.items-center.justify-between."
-            "box-border.rounded-t-8.w-full > div:nth-child(2) > "
-            "button.core-btn.core-btn-icon-only.pulse-button."
-            "core-btn-primary-text"
-        ),
-    ),
-    (
-        By.CSS_SELECTOR,
-        (
-            "div.px-16.py-8.flex.items-center.justify-between."
-            "box-border.rounded-t-8.w-full button.core-btn-icon-only"
-        ),
-    ),
-    (
-        By.XPATH,
-        (
-            "//div[contains(@class, 'rounded-t-8') and "
-            "contains(@class, 'px-16') and contains(@class, 'py-8')]"
-            "//button[contains(@class, 'core-btn-icon-only') and "
-            "(.//*[contains(@class, 'arco-icon-close')] or "
-            "@aria-label[contains(translate(., "
-            "'CLOSE', 'close'), 'close')] or "
-            "@title[contains(translate(., 'CLOSE', 'close'), "
-            "'close')])]"
-        ),
-    ),
+    # The tooltip-only close icon sits next to the pop-out button in the chat header.
+    (By.CSS_SELECTOR, "div.rounded-t-8 button:has(> svg.arco-icon-launch) "
+     "+ button.core-btn-icon-only:has(> svg.flex-shrink-0 > path:nth-of-type(2))"),
+    (By.CSS_SELECTOR, ", ".join(
+        f'div.rounded-t-8 button[{attribute}="{label}" i]'
+        for attribute in ("aria-label", "title")
+        for label in ("关闭", "Close", "收起", "收起聊天", "最小化", "Minimize", "Minimize chat", "Collapse chat")
+    )),
 )
 
 
@@ -323,8 +290,7 @@ class AcceptedCollaborationWorkflow(CreatorContactWorkflow):
                     self.driver.window_handles[-1]
                 )
         if sync._affiliate_window() is None:
-            self.open_find_creators()
-            if sync._affiliate_window() is None:
+            if sync._open_affiliate_from_store() is None:
                 raise ZiniaoWorkflowError(
                     "当前浏览器没有可用的联盟页面。"
                 )
@@ -424,6 +390,8 @@ class AcceptedCollaborationWorkflow(CreatorContactWorkflow):
                     str(element.get_attribute("title") or ""),
                 )
             ).casefold()
+            if any(word in (label + text) for word in ("新标签", "新窗口", "new tab", "new window")):
+                continue
             if (
                 "消息" in label
                 or "聊天" in label
@@ -543,7 +511,15 @@ class AcceptedCollaborationWorkflow(CreatorContactWorkflow):
             handle,
             missing_message=f"已接受达人列表未找到唯一达人 @{handle}。",
         )
-        self._click(self._creator_chat_button(row))
+        if self._visible_message_composers():
+            self.close_chat_drawer()
+            # Closing the previous conversation may re-render the creator table.
+            row = self._unique_row_with_text(
+                handle,
+                missing_message=f"关闭聊天后未找到唯一达人 @{handle}。",
+            )
+        button = self._creator_chat_button(row)
+        self._click(button, validator=lambda b: b == self._creator_chat_button(row))
         drawer_contact = self._wait(
             lambda _driver: self._drawer_contact(handle),
             message=f"聊天抽屉最近联系人中未找到目标达人 @{handle}。",
@@ -650,6 +626,42 @@ class AcceptedCollaborationWorkflow(CreatorContactWorkflow):
             "invitationId": invitation_id,
             "matchedProjectCardInChat": True,
         }
+
+    def greet_after_card(self, creator, message, digest, evidence):
+        _, handle = self.normalize_creator_handle(creator)
+        greeting = self.validate_greeting_message(message)
+        if not (self.greeting_sha256(greeting) == digest
+                and self._accepted_creator == handle.casefold()
+                and evidence.get("invitationGroupId") == self._project_group_id
+                and evidence.get("creatorHandle", "").lstrip("@").casefold() == handle.casefold()
+                and evidence.get("cardSent") is True
+                and evidence.get("targetPlanMessageVerified") is True
+                and evidence.get("finalSendVerified") is True
+                and evidence.get("targetPlanFlightStatus") in (3, 4)
+                and evidence.get("planCardServerIds")
+                and self._drawer_conversation_ready(handle)):
+            raise ZiniaoWorkflowError("合作卡片、聊天对象或招呼语快照校验失败。")
+        composers = self._visible_message_composers()
+        if len(composers) != 1:
+            raise ZiniaoWorkflowError("聊天输入框不唯一。")
+        composer = composers[0]
+        def outgoing():
+            return [e for e in self._chat_message_elements(greeting)
+                    if e.find_elements(By.XPATH, "ancestor-or-self::*[contains(@class,'chatd-message--right')]")]
+        existing = outgoing()
+        if not existing:
+            if self._composer_value(composer).strip():
+                raise ZiniaoWorkflowError("聊天输入框有草稿，保留草稿并停止。")
+            self._set_composer_value(composer, greeting)
+            def verified(_button):
+                return bool(self._drawer_conversation_ready(handle)
+                            and self._composer_value(composer) == greeting)
+            self._click(self._message_send_button(composer), validator=verified)
+            self._wait(lambda _: self._drawer_conversation_ready(handle)
+                       and outgoing(),
+                       message="招呼语发送结果不确定，请人工复核。", timeout_seconds=12)
+        return WorkflowStepResult(step=4, action="send_greeting", success=True,
+            evidence={"messageSent": True, "alreadySent": bool(existing), "creatorHandle": handle})
 
     def close_chat_drawer(self) -> WorkflowStepResult:
         """Close a legacy drawer, or defer persistent-panel cleanup to its tab."""

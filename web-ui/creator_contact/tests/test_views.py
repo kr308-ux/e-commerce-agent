@@ -153,7 +153,6 @@ class CreatorContactViewTests(CreatorContactTestCase):
         self.assertEqual(task.greeting_snapshot, "Hello creator")
         self.assertEqual(task.invitation_name_snapshot, "金色拉链+短裤13")
         self.assertEqual(task.targets.count(), 3)
-        self.assertEqual(task.model_name, settings.DOM_FALLBACK_MODEL)
 
     def test_create_task_from_creator_id_rule_auto_selects_full_batch(self):
         response = self.client.post(

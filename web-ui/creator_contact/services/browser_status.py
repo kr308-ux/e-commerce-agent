@@ -75,19 +75,15 @@ def _is_store_home_url(url: object) -> bool:
     parsed = urlparse(str(url or "").strip())
     host = (parsed.hostname or "").lower().rstrip(".")
     path = parsed.path.lower().rstrip("/")
-    if (
-        parsed.scheme not in {"http", "https"}
-        or host.startswith(("affiliate.", "creator.", "im."))
+    if parsed.scheme not in {"http", "https"} or host.startswith(
+        ("affiliate.", "creator.", "im.")
     ):
         return False
-    seller_host = (
-        ("seller" in host or host.startswith("shop."))
-        and (
-            host == "tiktok.com"
-            or host.endswith(".tiktok.com")
-            or host == "tiktokshop.com"
-            or host.endswith(".tiktokshop.com")
-        )
+    seller_host = ("seller" in host or host.startswith("shop.")) and (
+        host == "tiktok.com"
+        or host.endswith(".tiktok.com")
+        or host == "tiktokshop.com"
+        or host.endswith(".tiktokshop.com")
     )
     global_shop_host = (
         host == "tiktokglobalshop.com"
@@ -95,9 +91,7 @@ def _is_store_home_url(url: object) -> bool:
         or host == "tiktokshopglobalselling.com"
         or host.endswith(".tiktokshopglobalselling.com")
     )
-    return (
-        seller_host or global_shop_host
-    ) and (
+    return (seller_host or global_shop_host) and (
         path in {"", "/home", "/homepage", "/dashboard"}
         or path.startswith(("/home/", "/homepage/", "/dashboard/"))
     )
@@ -116,9 +110,7 @@ def _ready_status(
         "statusLabel": "店铺首页已就绪",
         "connectionMode": connection_mode,
         "connectionModeLabel": (
-            "复用已有浏览器"
-            if connection_mode == "reused"
-            else "本次启动新浏览器"
+            "复用已有浏览器" if connection_mode == "reused" else "本次启动新浏览器"
         ),
         "debuggingPort": port,
         "currentUrl": current_url,
@@ -143,7 +135,6 @@ def browser_readiness(store_id: str) -> dict[str, object]:
     except (TypeError, ValueError):
         port = 0
     browser_id = str(value.get("devtoolsBrowserId") or "")
-    current_url = str(value.get("currentUrl") or "")
     has_endpoint = 1 <= port <= 65535 and bool(browser_id)
     if not has_endpoint:
         status = _empty_status(
@@ -159,30 +150,54 @@ def browser_readiness(store_id: str) -> dict[str, object]:
         timeout_seconds=settings.ZINIAO_BROWSER_STATUS_PROBE_TIMEOUT_SECONDS,
     )
     if pages is None:
-        return _empty_status("浏览器 DevTools 端点已失效，请重新执行预启动。")
-    if value.get("status") != "ready" or value.get("homePageReady") is not True:
-        recovered_home_url = next(
+        status = _empty_status("浏览器 DevTools 连接中断，等待恢复。")
+        status["status"] = "disconnected"
+        return status
+    urls = [str(page.get("url") or "") for page in pages if page.get("type") == "page"]
+    routes = [urlparse(url) for url in urls]
+    shop_routes = [
+        r
+        for r in routes
+        if r.scheme == "https"
+        and (r.hostname or "").endswith(
             (
-                str(page.get("url") or "")
-                for page in pages
-                if page.get("type") == "page"
-                and _is_store_home_url(page.get("url"))
-            ),
-            "",
-        )
-        if recovered_home_url:
-            return _ready_status(
-                value,
-                port=port,
-                current_url=recovered_home_url,
+                ".tiktokshopglobalselling.com",
+                ".tiktokglobalshop.com",
+                ".tiktokshop.com",
+                ".tiktok.com",
             )
-        status = _empty_status(
-            str(value.get("errorMessage") or "店铺首页验收未通过。")
         )
+    ]
+    login = any(
+        r.path.rstrip("/").lower() in {"/login", "/signin", "/account/login"}
+        or r.path.startswith(("/login/", "/signin/", "/account/login/"))
+        for r in shop_routes
+    )
+    home = next((url for url in urls if _is_store_home_url(url)), "")
+    if login:
+        status = _empty_status("登录失效，当前建联任务已停止。请登录后手动重试。")
+        status.update(
+            status="waiting_for_login",
+            statusLabel="等待登录或验证码",
+            debuggingPort=port,
+            connectionMode="reused",
+            connectionModeLabel="浏览器保持连接",
+        )
+        return status
+    if home:
+        return _ready_status(value, port=port, current_url=home)
+    if any(
+        r.path.startswith(("/affiliate/", "/connection/", "/seller/im"))
+        or (r.hostname or "").startswith("affiliate.")
+        for r in shop_routes
+    ):
+        status = _ready_status(value, port=port, current_url="")
+        status["statusLabel"] = "店铺工作页已连接"
+        return status
+    if value.get("status") != "ready" or value.get("homePageReady") is not True:
+        status = _empty_status(str(value.get("errorMessage") or "店铺首页验收未通过。"))
         waiting_for_login = value.get("status") == "waiting_for_login"
-        status["status"] = (
-            "waiting_for_login" if waiting_for_login else "error"
-        )
+        status["status"] = "waiting_for_login" if waiting_for_login else "error"
         if waiting_for_login:
             status["statusLabel"] = "等待登录或验证码"
             status["connectionMode"] = "reused"
@@ -191,13 +206,4 @@ def browser_readiness(store_id: str) -> dict[str, object]:
             status["currentUrl"] = str(value.get("currentUrl") or "")
         status["checkedAt"] = str(value.get("checkedAt") or "")
         return status
-    if not current_url:
-        return _empty_status("浏览器状态记录缺少已验收的店铺首页。")
-    home_page_live = any(
-        page.get("type") == "page" and str(page.get("url") or "") == current_url
-        for page in pages
-    )
-    if not home_page_live:
-        return _empty_status("已验收的店铺首页标签页已关闭或发生跳转。")
-
-    return _ready_status(value, port=port, current_url=current_url)
+    return _empty_status("未检测到店铺首页或联盟工作页。")

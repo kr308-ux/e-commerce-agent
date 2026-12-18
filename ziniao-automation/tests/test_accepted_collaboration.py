@@ -92,6 +92,24 @@ class AcceptedCollaborationWorkflowTests(unittest.TestCase):
         self.assertTrue(clicked)
         workflow._click.assert_called_once_with(toggle)
 
+    def test_switch_closes_previous_chat_and_refinds_row(self) -> None:
+        workflow = self._ready_workflow()
+        old_row, new_row = Mock(), Mock()
+        workflow._unique_row_with_text = Mock(side_effect=[old_row, new_row])
+        workflow._visible_message_composers = Mock(return_value=[Mock()])
+        workflow.close_chat_drawer = Mock()
+        workflow._creator_chat_button = Mock()
+        workflow._click = Mock()
+        workflow._wait = Mock(return_value=Mock())
+        workflow._drawer_conversation_ready = Mock(return_value={
+            "drawerSelectedHandleMatched": True, "drawerComposerVisible": True,
+        })
+
+        workflow.open_creator_chat("@highest")
+
+        workflow.close_chat_drawer.assert_called_once_with()
+        workflow._creator_chat_button.assert_called_once_with(new_row)
+
     def test_chat_icon_auto_selects_recent_contact(self) -> None:
         workflow = self._ready_workflow()
         row = Mock()
@@ -108,6 +126,7 @@ class AcceptedCollaborationWorkflowTests(unittest.TestCase):
         )
         workflow._click = Mock()
 
+        workflow._visible_message_composers = Mock(return_value=[])
         result = workflow.open_creator_chat("@highest")
 
         self.assertEqual(
@@ -244,6 +263,7 @@ class AcceptedCollaborationWorkflowTests(unittest.TestCase):
         workflow._drawer_conversation_ready = Mock(return_value=False)
         workflow._click = Mock()
 
+        workflow._visible_message_composers = Mock(return_value=[])
         result = workflow.open_creator_chat("@highest")
 
         self.assertEqual(
@@ -490,7 +510,7 @@ class AcceptedCollaborationWorkflowTests(unittest.TestCase):
         workflow._visible_message_composers = Mock(return_value=[])
         visible_button = Mock()
         workflow.driver.find_elements = Mock(
-            side_effect=[[], [visible_button]]
+            return_value=[visible_button]
         )
         workflow._is_visible = Mock(
             side_effect=lambda element: element is visible_button

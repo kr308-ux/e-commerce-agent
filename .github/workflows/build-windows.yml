@@ -62,10 +62,6 @@ jobs:
         shell: pwsh
         run: ./packaging/windows/smoke-test.ps1
 
-      - name: Download and verify OpenCode runtime
-        shell: pwsh
-        run: ./packaging/windows/download-opencode.ps1
-
       - name: Assemble and scan release
         shell: pwsh
         run: |

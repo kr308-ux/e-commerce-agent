@@ -1,4 +1,4 @@
-"""Build and revise unconfirmed creator-import previews in memory."""
+"""Build unconfirmed creator-import previews in memory."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from typing import Any
 
 from django.conf import settings
 
-from .ai_rule_advisor import ImportRuleAdvisor
 from .import_rules import (
     build_initial_rule,
     field_mapping_labels,
@@ -69,38 +68,6 @@ def create_preview(
     return state
 
 
-def revise_preview(
-    *,
-    preview_id: str,
-    instruction: str,
-    advisor: ImportRuleAdvisor | None = None,
-) -> PreviewState:
-    state = preview_store.get(preview_id)
-    proposed = (advisor or ImportRuleAdvisor()).revise_rule(
-        instruction=instruction,
-        rows=state.rows,
-        current_rule=state.current_rule,
-        task_id=preview_id,
-    )
-    state.rule_history.append(
-        RuleHistoryEntry(
-            version=state.current_version + 1,
-            rule=proposed,
-            source="AI",
-            user_instruction=str(instruction).strip(),
-        )
-    )
-    state.converted_sample = preview_rows(
-        state.rows,
-        proposed,
-        limit=settings.IMPORT_PREVIEW_ROWS,
-    )
-    state.field_mappings = field_mapping_labels(proposed, state.rows)
-    state.warnings = []
-    preview_store.put(state)
-    return state
-
-
 def preview_payload(state: PreviewState) -> dict[str, Any]:
     sales_windows = sorted(
         {
@@ -130,7 +97,7 @@ def preview_payload(state: PreviewState) -> dict[str, Any]:
             {
                 "version": entry.version,
                 "source": entry.source,
-                "sourceLabel": "系统识别" if entry.source == "SYSTEM" else "大模型修正",
+                "sourceLabel": "系统识别",
                 "userInstruction": entry.user_instruction,
             }
             for entry in state.rule_history

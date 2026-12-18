@@ -26,7 +26,9 @@ class BrowserMemoryGuard:
         *,
         settings: Any,
         connector: Any,
+        simulation_recycle: bool = False,
     ) -> None:
+        self.simulation_recycle = simulation_recycle
         self.settings = settings
         self.connector = connector
         self.processed_since_recycle = 0
@@ -51,7 +53,7 @@ class BrowserMemoryGuard:
 
         return cls(
             settings=ZiniaoSettings.from_env(),
-            connector=connect_reusable_store,
+            connector=lambda config, store: connect_reusable_store(config, store, allow_start=False),
         )
 
     @staticmethod
@@ -144,12 +146,18 @@ class BrowserMemoryGuard:
         creator_count: int = 1,
         force_recycle: bool = False,
     ) -> dict[str, Any]:
-        """Measure the retained search page and recycle it when required."""
+        """Record diagnostics; only the explicit memory simulation may close a store."""
         self.processed_since_recycle += creator_count
         owns_connection = connection is None
         try:
             if owns_connection:
-                connection = self.connector(self.settings, store_id)
+                try:
+                    connection = self.connector(self.settings, store_id)
+                except Exception as error:
+                    if self.simulation_recycle:
+                        raise
+                    return {"enabled": True, "strategy": "resident", "recycled": False,
+                            "metricError": type(error).__name__, "warnings": ["ATTACH_FAILED"]}
             driver = connection.session.driver
             if driver is None:
                 raise BrowserMemoryGuardError("紫鸟浏览器未返回可用驱动。")
@@ -183,6 +191,25 @@ class BrowserMemoryGuard:
                 # The prior browser was already unavailable (for example, a
                 # crashed renderer). The new session is the recovery.
                 reasons.append("BROWSER_SESSION_RECREATED")
+            if not self.simulation_recycle:
+                evidence["strategy"] = "resident"
+                evidence["tabCount"] = len(driver.window_handles)
+                if "JS_HEAP_THRESHOLD" in reasons:
+                    try:
+                        driver.execute_cdp_cmd("HeapProfiler.collectGarbage", {})
+                        after = self._metrics(driver)
+                        evidence["afterGC"] = after
+                        evidence["memoryPressure"] = (
+                            after.get("jsHeapUsedBytes", heap_bytes)
+                            >= self.settings.browser_max_js_heap_mb * 1024 * 1024
+                        )
+                    except Exception as error:
+                        evidence["gcError"] = type(error).__name__
+                        evidence["memoryPressure"] = True
+                evidence["warnings"] = [r for r in reasons if r != "CREATOR_BATCH_LIMIT"]
+                if "CREATOR_BATCH_LIMIT" in reasons:
+                    self.processed_since_recycle = 0
+                return evidence
             if not reasons:
                 return evidence
 

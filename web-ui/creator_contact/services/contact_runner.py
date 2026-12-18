@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import time
+
+from .browser_status import browser_readiness
 import re
 import subprocess
 from typing import Any, Protocol
@@ -221,6 +224,10 @@ def _invitation_evidence_error(
             or result.get("alreadySent") is True
         )
     )
+    if result.get("listInvitation") is True:
+        if completion_verified and result.get("invitationSubmissionConfirmed") is True:
+            return None
+        return ("INVITATION_NOT_VERIFIED", "未取得列表邀请成功回执。")
     cleanup_verified = (
         result.get("creatorDetailTargetGone") is True
         and result.get("creatorTabsClosed") is True
@@ -454,6 +461,7 @@ class SubprocessContactExecutor:
 
         command = automation_command(
             "ziniao_automation.contact_task_runner",
+            "--list-invite",
             "--task-id",
             f"{task.pk}:{target.pk}",
             "--store-id",
@@ -470,8 +478,6 @@ class SubprocessContactExecutor:
             "11",
             "--confirm-send-greeting",
             "--confirm-send-invitation",
-            "--model",
-            task.model_name,
             python_executable=self.python_executable,
         )
         environment = automation_environment()
@@ -484,11 +490,23 @@ class SubprocessContactExecutor:
                 env=environment,
                 timeout=self.timeout_seconds,
             )
-        except subprocess.TimeoutExpired as error:
-            raise ContactExecutionError("联系达人子进程执行超时。") from error
+        except subprocess.TimeoutExpired:
+            return dict(success=False, reviewRequired=True, errorCode="INVITE_TIMEOUT",
+                        errorMessage="邀请进程超时，请核对项目成员后再操作。")
         output = "\n".join(
             part for part in (completed.stdout, completed.stderr) if part
         )
+        try:
+            receipt = json.loads(completed.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            receipt = {}
+        if isinstance(receipt, dict) and receipt.get("listInvitation") is True:
+            if receipt.get("creator") != target.imported_creator_id.lstrip("@") or receipt.get("invitationGroupId") != task.invitation_id_snapshot:
+                raise ContactExecutionError("列表邀请回执与任务不符。")
+            return receipt
+        if not output.strip() or (completed.returncode and not receipt):
+            return dict(success=False, reviewRequired=True, taskFatal=True,
+                        errorCode="INVITE_RECEIPT_MISSING", errorMessage="未取得邀请结果，请人工复核。")
         normalized = self._parse_output(output)
         if completed.returncode != 0:
             message = normalized.get("errorMessage") or output[-2000:]
@@ -831,6 +849,13 @@ class SubprocessCardExecutor:
             python_executable=self.python_executable,
         )
         environment = automation_environment()
+        pending_greetings = [t for t in [target] if not t.message_sent]
+        if pending_greetings and not task.confirm_send_greeting:
+            raise ContactExecutionError("缺少招呼语发送授权。")
+        environment["CONTACT_GREETINGS"] = json.dumps({
+            t.normalized_handle.casefold(): {"text": task.greeting_snapshot, "digest": task.greeting_sha256}
+            for t in pending_greetings
+        })
         try:
             completed = run_task_subprocess(
                 task.pk,
@@ -899,6 +924,7 @@ class SubprocessCardExecutor:
                         "verify_project_creator_membership": (
                             "核验项目精确达人"
                         ),
+                        "send_greeting": "卡片验收后发送招呼语",
                         "open_accepted_creator_chat": "打开已接受达人聊天",
                         "send_accepted_creator_collaboration_card": (
                             "发送定向合作卡片"
@@ -919,6 +945,7 @@ class SubprocessCardExecutor:
         self,
         task: CreatorContactTask,
         targets: list[CreatorContactTarget],
+        *, on_result=None,
     ) -> dict[int, dict[str, Any]]:
         """Open the project once and deliver every target from its detail page."""
         if not targets:
@@ -952,12 +979,31 @@ class SubprocessCardExecutor:
             python_executable=self.python_executable,
         )
         environment = automation_environment()
+        pending_greetings = [t for t in targets if not t.message_sent]
+        if pending_greetings and not task.confirm_send_greeting:
+            raise ContactExecutionError("缺少招呼语发送授权。")
+        environment["CONTACT_GREETINGS"] = json.dumps({
+            t.normalized_handle.casefold(): {"text": task.greeting_snapshot, "digest": task.greeting_sha256}
+            for t in pending_greetings
+        })
+
+        def progress(line):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                return
+            raw = event.get("creatorProgress") if isinstance(event, dict) else None
+            if isinstance(raw, dict) and on_result:
+                on_result(self._normalize_payload(raw))
+
+        environment["CONTACT_PROGRESS"] = "1"
         try:
             completed = run_task_subprocess(
                 task.pk,
                 command,
                 cwd=runtime_cwd(),
                 env=environment,
+                on_line=progress,
                 timeout=self.timeout_seconds * max(1, len(targets)),
             )
         except subprocess.TimeoutExpired as error:
@@ -1443,14 +1489,40 @@ class CreatorContactRunner:
         executor: ContactExecutor | None = None,
         card_executor: CardExecutor | None = None,
         membership_executor: MembershipExecutor | None = None,
+        monitor_browser: bool = False,
     ) -> None:
         self.task = task
+        self.monitor_browser = monitor_browser
+        self.memory_pressure = False
         self.executor = executor or SubprocessContactExecutor()
         self.card_executor = card_executor or SubprocessCardExecutor()
         self.membership_executor = (
             membership_executor or SubprocessMembershipExecutor()
         )
         self.browser_memory_guard: BrowserMemoryGuard | None = None
+
+    def _await_browser(self) -> None:
+        if not self.monitor_browser:
+            return
+        while True:
+            if self._cancellation_requested():
+                raise TaskCancellationRequested()
+            state = browser_readiness(self.task.store_id)
+            if state["ready"]:
+                if not self.memory_pressure:
+                    return
+                guard = self._browser_memory_guard()
+                sample = guard.after_creator(self.task.store_id, creator_count=0)
+                self.memory_pressure = bool(sample.get("memoryPressure") or sample.get("metricError") == "ATTACH_FAILED")
+                if not self.memory_pressure:
+                    return
+                step = "暂停建联：搜索页内存偏高，请刷新查找达人页，释放后自动继续。"
+            else:
+                raise BrowserMemoryGuardError("浏览器登录或连接失效，任务已结束。请登录后手动重试。")
+            if self.task.current_step != step:
+                self.task.current_step = step[:200]
+                self.task.save(update_fields=["current_step", "updated_at"])
+            time.sleep(15 if self.memory_pressure else 3)
 
     def run(self) -> CreatorContactTask:
         self.task.refresh_from_db()
@@ -1493,6 +1565,12 @@ class CreatorContactRunner:
                 self._update_progress(index, len(targets), target)
                 continue
 
+            try:
+                self._await_browser()
+            except BrowserMemoryGuardError as error:
+                return self._fail_task("BROWSER_NOT_READY", str(error))
+            except TaskCancellationRequested:
+                return self._cancel_task()
             target.status = CreatorContactTarget.Status.RUNNING
             target.started_at = timezone.now()
             target.finished_at = None
@@ -1520,6 +1598,8 @@ class CreatorContactRunner:
             self._persist_steps(target, result.get("steps") or [])
             self._persist_target_result(target, result)
             self._update_progress(index, len(targets), target)
+            if self.monitor_browser and not browser_readiness(self.task.store_id)["ready"]:
+                return self._fail_task("BROWSER_NOT_READY", "登录或连接失效，任务已结束，请登录后手动重试。")
             if result.get("taskFatal") is True:
                 return self._fail_task(
                     str(
@@ -1537,6 +1617,7 @@ class CreatorContactRunner:
                         target,
                         force_recycle=(
                             result.get("success") is not True
+                            and not result.get("conflictDialogsClosed")
                             and not _exact_creator_unavailable(result)
                         ),
                     )
@@ -1555,7 +1636,7 @@ class CreatorContactRunner:
         except TaskCancellationRequested:
             return self._cancel_task()
         except BrowserMemoryGuardError as error:
-            return self._fail_task("BROWSER_MEMORY_RECYCLE_FAILED", _redact(error))
+            return self._fail_task("BROWSER_NOT_READY" if "登录" in str(error) else "BROWSER_MEMORY_RECYCLE_FAILED", _redact(error))
         if self._cancellation_requested():
             return self._cancel_task()
         return self._finish_task()
@@ -1582,6 +1663,7 @@ class CreatorContactRunner:
                 "errorType": type(error).__name__, "errorMessage": _redact(error),
             }, evidence_key=evidence_key)
             raise BrowserMemoryGuardError(_redact(error)) from error
+        self.memory_pressure = evidence.get("memoryPressure") is True
         self._persist_browser_memory_guard(target, evidence, evidence_key=evidence_key)
 
     @staticmethod
@@ -1604,39 +1686,51 @@ class CreatorContactRunner:
         target.refresh_from_db()
 
     def _run_card_phase(self) -> None:
-        targets = list(
-            self.task.targets.filter(
-                status=CreatorContactTarget.Status.INVITATION_COMPLETED,
-            ).order_by("rank")
-        )
+        eligible = Q(status=CreatorContactTarget.Status.INVITATION_COMPLETED)
+        if isinstance(self.card_executor, SubprocessCardExecutor):
+            # Recheck missing invitation toasts on the same project page as delivery.
+            eligible |= Q(
+                status=CreatorContactTarget.Status.REVIEW_REQUIRED,
+                invitation_group_id=self.task.invitation_id_snapshot,
+                card_sent=False, message_sent=False, result__listInvitation=True,
+                error_message__startswith="未取得平台邀请成功提示",
+            )
+        targets = list(self.task.targets.filter(eligible).order_by("rank"))
         if not targets:
             return
-        if not isinstance(self.card_executor, SubprocessCardExecutor):
-            self._run_card_batch(targets, completed_before=0, total=len(targets))
-            return
+        if self._cancellation_requested():
+            raise TaskCancellationRequested()
+        self._await_browser()
+        self._run_card_batch(targets, completed_before=0, total=len(targets))
 
-        # Persist each bounded batch before releasing the browser. Completed
-        # invitations/cards are never replayed as part of memory recovery.
-        try:
-            guard = self._browser_memory_guard()
-        except Exception as error:
-            raise BrowserMemoryGuardError(_redact(error)) from error
-        completed = 0
-        while completed < len(targets):
-            if self._cancellation_requested():
-                raise TaskCancellationRequested()
-            batch_size = max(
-                1, guard.settings.browser_recycle_after_creators
-                - guard.processed_since_recycle,
+    def _save_delivery(self, target, result):
+        if target.status == CreatorContactTarget.Status.REVIEW_REQUIRED and not target.invitation_created:
+            if not (
+                result.get("projectMembershipVerified") is True
+                and result.get("acceptedCreatorsPageVisible") is True
+                and result.get("invitationGroupId") == self.task.invitation_id_snapshot
+                and str(result.get("creator", "")).lstrip("@").casefold() == target.normalized_handle
+            ):
+                return
+            self._persist_target_result(target, {
+                "success": True, "listInvitation": True, "alreadySent": True,
+                "invitationGroupId": self.task.invitation_id_snapshot,
+                "invitationCompleted": True, "invitationCreated": True,
+                "invitationVerificationSource": "accepted_creator_list",
+                "invitationSubmissionConfirmed": True, "messageSent": False,
+                "originalError": target.error_message,
+            })
+        if result.get("deliveryStarted"):
+            self.task.targets.filter(pk=target.pk).update(
+                status=CreatorContactTarget.Status.REVIEW_REQUIRED,
+                current_step="正在发送卡片与招呼语",
+                error_code="DELIVERY_IN_PROGRESS",
+                error_message="若任务中断，请核对聊天记录。",
+                updated_at=timezone.now(),
             )
-            batch = targets[completed:completed + batch_size]
-            self._run_card_batch(batch, completed_before=completed, total=len(targets))
-            self._guard_after_creator(
-                batch[-1], creator_count=len(batch),
-                force_recycle=any(not target.card_sent for target in batch),
-                evidence_key="cardBrowserMemoryGuard",
-            )
-            completed += len(batch)
+            return
+        self._persist_steps(target, result.get("steps") or [])
+        self._persist_card_result(target, result)
 
     def _run_card_batch(
         self, targets: list[CreatorContactTarget], *,
@@ -1648,9 +1742,31 @@ class CreatorContactRunner:
         self.task.save(update_fields=["current_step", "updated_at"])
         batch_executor = getattr(self.card_executor, "run_many", None)
         results: dict[int, dict[str, Any]] = {}
+        saved = set()
+        started = set()
+        by_handle = {target.normalized_handle: target for target in targets}
+
+        def save_progress(result):
+            handle = str(result.get("creator", "")).lstrip("@").casefold()
+            target = by_handle.get(handle)
+            if target is None or target.pk in saved:
+                return
+            if result.get("deliveryStarted"):
+                started.add(target.pk)
+                self._save_delivery(target, result)
+                return
+            self._save_delivery(target, result)
+            saved.add(target.pk)
+            self.task.progress = min(99, 70 + int(len(saved) / total * 29))
+            self.task.current_step = f"已处理 {len(saved)}/{total} 位达人，最近处理 @{handle}"
+            self.task.save(update_fields=["progress", "current_step", "updated_at"])
+
         if callable(batch_executor):
             try:
-                results = batch_executor(self.task, targets)
+                if isinstance(self.card_executor, SubprocessCardExecutor):
+                    results = batch_executor(self.task, targets, on_result=save_progress)
+                else:
+                    results = batch_executor(self.task, targets)
             except TaskCancellationRequested:
                 raise
             except Exception as error:
@@ -1689,8 +1805,14 @@ class CreatorContactRunner:
                 ),
                 "steps": [],
             }
-            self._persist_steps(target, result.get("steps") or [])
-            self._persist_card_result(target, result)
+            if target.pk in started and target.pk not in saved and not result.get("success"):
+                result = dict(result, reviewRequired=True)
+            if target.pk not in saved:
+                self._save_delivery(target, result)
+            if result.get("errorCode") == "LOGIN_EXPIRED":
+                raise BrowserMemoryGuardError("登录失效，请登录后手动重试任务。")
+            if target.pk in saved:
+                continue
             self.task.progress = min(
                 99,
                 70 + int((completed_before + index) / max(total, 1) * 29),
@@ -1897,14 +2019,6 @@ class CreatorContactRunner:
                 result.get("invitationCreated") is True
                 or result.get("invitationSent") is True
             )
-            locked.opencode_session_id = str(
-                result.get("sessionID") or ""
-            )[:120]
-            if locked.opencode_session_id and not self.task.opencode_session_id:
-                self.task.opencode_session_id = locked.opencode_session_id
-                self.task.save(
-                    update_fields=["opencode_session_id", "updated_at"]
-                )
             locked.result = _json_safe(
                 {
                     key: value
@@ -1921,7 +2035,7 @@ class CreatorContactRunner:
             )
             invitation_success = (
                 result.get("success") is True
-                and locked.message_sent
+                and (locked.message_sent or result.get("listInvitation") is True)
                 and locked.invitation_created
                 and invitation_evidence_error is None
             )
@@ -1943,19 +2057,14 @@ class CreatorContactRunner:
                 )[:100]
                 locked.error_message = _redact(
                     result.get("errorMessage")
-                    or "自动恢复与模型兜底均失败，且已存在写入证据。"
+                    or "自动恢复失败，且已存在写入证据。"
                 )
             elif skip_requested:
                 locked.status = CreatorContactTarget.Status.SKIPPED
-                exact_creator_unavailable = (
-                    result.get("errorCode")
-                    == "CREATOR_EXACT_MATCH_UNAVAILABLE"
-                )
-                locked.current_step = (
-                    "精确达人账号不可用，已跳过"
-                    if exact_creator_unavailable
-                    else "定向合作邀请未完成，已跳过"
-                )
+                locked.current_step = {
+                    "CREATOR_EXACT_MATCH_UNAVAILABLE": "精确达人账号不可用，已跳过",
+                    "INVITATION_CONFLICT": "邀请冲突，已保留原邀请并跳过",
+                }.get(result.get("errorCode"), "定向合作邀请未完成，已跳过")
                 locked.error_code = str(
                     result.get("errorCode")
                     or "INVITATION_NOT_VERIFIED"
@@ -2021,6 +2130,8 @@ class CreatorContactRunner:
             )[:128]
             if result_group_id:
                 locked.invitation_group_id = result_group_id
+            if result.get("messageSent") is True and result_group_id == self.task.invitation_id_snapshot:
+                locked.message_sent = True
             locked.card_sent = result.get("cardSent") is True
             locked.target_plan_message_verified = (
                 result.get("targetPlanMessageVerified") is True
@@ -2055,7 +2166,7 @@ class CreatorContactRunner:
             )
             if card_success:
                 locked.status = CreatorContactTarget.Status.SUCCESS
-                locked.current_step = "定向合作卡片发送成功"
+                locked.current_step = "合作卡片与招呼语均已发送"
                 locked.error_code = ""
                 locked.error_message = ""
             elif result.get("reviewRequired") is True:
@@ -2132,11 +2243,12 @@ class CreatorContactRunner:
         ).count()
         if (
             failed == 0
+            and succeeded > 0
             and card_pending == 0
             and review_required == 0
         ):
             status = CreatorContactTask.Status.SUCCESS
-        elif succeeded or skipped or card_pending or review_required:
+        elif succeeded or card_pending or review_required:
             status = CreatorContactTask.Status.PARTIAL_SUCCESS
         else:
             status = CreatorContactTask.Status.FAILED

@@ -3,15 +3,13 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from selenium.webdriver.common.by import By
 
 from ziniao_automation.adaptive_locator import (
     AdaptiveLocatorEngine,
     AdaptiveLocatorStore,
-    CandidateSelection,
-    ElementCandidate,
     collect_ax_candidates,
     page_key,
     synthesize_recipes,
@@ -255,82 +253,8 @@ class AdaptiveLocatorCandidateTests(unittest.TestCase):
         self.assertEqual(candidates[0].backend_dom_node_id, 101)
         self.assertNotIn(
             "backend_dom_node_id",
-            candidates[0].to_model_dict(),
+            candidates[0].to_snapshot_dict(),
         )
-
-    def test_engine_falls_back_to_dom_when_ax_selection_stops(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        engine = AdaptiveLocatorEngine(
-            AdaptiveLocatorStore(
-                Path(directory.name) / "locators.sqlite3"
-            )
-        )
-        driver = Mock()
-        driver.current_url = "https://seller.test/connection/creator"
-        element = Mock()
-        ax_candidate = ElementCandidate(
-            candidate_id="ax-001",
-            source="ax",
-            role="button",
-            name="Ambiguous",
-            backend_dom_node_id=1,
-        )
-        dom_candidate = ElementCandidate(
-            candidate_id="dom-001",
-            source="dom",
-            role="button",
-            name="Send",
-            immediate_strategy="css",
-            immediate_value="button.send",
-        )
-        selections: list[str] = []
-
-        def select(
-            _snapshot_id: str,
-            _purpose: str,
-            _page: str,
-            candidates: list[ElementCandidate],
-        ) -> CandidateSelection:
-            selections.append(candidates[0].source)
-            if candidates[0].source == "ax":
-                return CandidateSelection(decision="stop")
-            return CandidateSelection(
-                decision="select",
-                candidate_id="dom-001",
-                confidence=0.96,
-            )
-
-        with (
-            patch(
-                "ziniao_automation.adaptive_locator.collect_ax_candidates",
-                return_value=("ax-snapshot", [ax_candidate]),
-            ),
-            patch(
-                "ziniao_automation.adaptive_locator.collect_dom_candidates",
-                return_value=("dom-snapshot", [dom_candidate]),
-            ),
-            patch(
-                "ziniao_automation.adaptive_locator.resolve_candidate",
-                return_value=element,
-            ),
-            patch(
-                "ziniao_automation.adaptive_locator.synthesize_recipes",
-                return_value=[],
-            ),
-        ):
-            result = engine.locate(
-                driver,
-                purpose="发送按钮",
-                attempted_selectors=(),
-                dom_snapshot=lambda: {"elements": []},
-                select_candidate=select,
-            )
-
-        self.assertIs(result.element, element)
-        self.assertEqual(selections, ["ax", "dom"])
-        self.assertEqual(result.event["candidateSource"], "dom")
-        self.assertEqual(len(result.event["attempts"]), 2)
 
     def test_local_recipe_synthesis_requires_unique_same_element(
         self,

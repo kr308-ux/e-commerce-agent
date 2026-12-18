@@ -114,32 +114,7 @@ USE_TZ = True
 STATIC_URL = "static/"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
-DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek/deepseek-v4-flash")
-DOM_FALLBACK_MODEL = os.getenv(
-    "DOM_FALLBACK_MODEL",
-    "deepseek/deepseek-v4-flash",
-)
-DOM_FALLBACK_TIMEOUT_SECONDS = int(
-    os.getenv("DOM_FALLBACK_TIMEOUT_SECONDS", "45")
-)
-IMPORT_RULE_MODEL = os.getenv(
-    "IMPORT_RULE_MODEL",
-    "deepseek/deepseek-v4-flash",
-)
-bundled_opencode = (
-    APP_HOME
-    / "runtime"
-    / "opencode"
-    / ("opencode.exe" if os.name == "nt" else "opencode")
-)
-OPENCODE_BINARY = os.getenv(
-    "OPENCODE_BINARY",
-    str(bundled_opencode if bundled_opencode.is_file() else "opencode"),
-)
 TASK_TIMEOUT_SECONDS = int(os.getenv("TASK_TIMEOUT_SECONDS", "1800"))
-IMPORT_RULE_TIMEOUT_SECONDS = int(
-    os.getenv("IMPORT_RULE_TIMEOUT_SECONDS", "120")
-)
 IMPORT_MAX_FILE_SIZE_BYTES = int(
     os.getenv("IMPORT_MAX_FILE_SIZE_MB", "20")
 ) * 1024 * 1024

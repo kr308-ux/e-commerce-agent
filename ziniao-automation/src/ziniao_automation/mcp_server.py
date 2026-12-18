@@ -8,7 +8,6 @@ import os
 import sys
 import time
 import uuid
-from pathlib import Path
 from typing import Any, Callable
 
 from shared.logger import JsonlAuditLogger, project_log_root
@@ -20,11 +19,13 @@ from .browser_connection import (
     connect_reusable_store,
 )
 from .config import ZiniaoSettings
-from .dom_fallback import DeepSeekDomFallback, is_dom_failure_message
+from .dom_fallback import LocalDomFallback, is_dom_failure_message
 from .errors import (
     ZiniaoError,
+    ZiniaoStoreSelectionError,
     ZiniaoWorkflowError,
 )
+from .models import StoreInfo
 from .session import SeleniumStoreSession
 
 
@@ -737,14 +738,10 @@ class ContactAutomationState:
                 "ziniao_disconnect": self._disconnect,
             }
             handler = handlers[tool_name]
-            stages = (
-                ("deterministic-1", False),
-                ("deterministic-2", False),
-                ("model-fallback", True),
-            )
+            stages = ("deterministic-1", "deterministic-2")
             last_error: Exception | None = None
             used_stages: list[str] = []
-            for stage_index, (stage, model_enabled) in enumerate(stages):
+            for stage_index, stage in enumerate(stages):
                 if stage_index > 0:
                     if (
                         last_error is None
@@ -776,10 +773,6 @@ class ContactAutomationState:
                             error=recovery_error,
                         )
                         break
-                if self.workflow is not None:
-                    self.workflow.set_model_fallback_enabled(
-                        model_enabled
-                    )
                 used_stages.append(stage)
                 try:
                     data = handler()
@@ -810,9 +803,6 @@ class ContactAutomationState:
                     )
                     if isinstance(evidence, dict):
                         evidence["stateMachineStages"] = used_stages
-                        evidence["modelFallbackStageUsed"] = (
-                            model_enabled
-                        )
                         if fallback_events:
                             evidence["adaptiveLocatorUsed"] = True
                             evidence["adaptiveLocatorEvents"] = (
@@ -829,14 +819,6 @@ class ContactAutomationState:
                 )
 
             assert last_error is not None
-            diagnosis = (
-                self.workflow.diagnose_dom_failure(
-                    step_name=tool_name,
-                    error_message=self._safe_message(last_error),
-                )
-                if self.workflow is not None
-                else {}
-            )
             failure = _failure(
                 (
                     type(last_error).__name__
@@ -848,11 +830,7 @@ class ContactAutomationState:
             failure["error"]["stateMachineStages"] = used_stages
             failure["error"]["adaptiveLocatorOrder"] = [
                 "persisted_recipe",
-                "accessibility_tree",
-                "dom_candidates",
             ]
-            if diagnosis:
-                failure["error"]["modelDiagnosis"] = diagnosis
             if self.workflow is not None:
                 fallback_events = (
                     self.workflow.consume_dom_fallback_events()
@@ -935,7 +913,7 @@ class ContactAutomationState:
             and requested_store_id != self.expected_store_id
         ):
             raise ZiniaoWorkflowError(
-                "模型提交的 storeId 与任务固定店铺不一致。"
+                "提交的 storeId 与任务固定店铺不一致。"
             )
         settings = ZiniaoSettings.from_env()
         connection = connect_reusable_store(
@@ -950,7 +928,7 @@ class ContactAutomationState:
         self.workflow = CreatorContactWorkflow(
             session.driver,
             timeout_seconds=60,
-            dom_fallback=DeepSeekDomFallback.from_env(
+            dom_fallback=LocalDomFallback.from_env(
                 task_id=self.task_id,
                 session_id=self.session_id,
             ),
@@ -1050,7 +1028,7 @@ class ContactAutomationState:
         if self.expected_greeting:
             if expected_sha256 != self.expected_greeting_sha256:
                 raise ZiniaoWorkflowError(
-                    "模型提交的招呼语哈希与任务固定快照不一致。"
+                    "提交的招呼语哈希与任务固定快照不一致。"
                 )
             greeting = self.expected_greeting
         return self._require_workflow().send_greeting(
@@ -1161,7 +1139,13 @@ class ContactAutomationState:
         session = self.session
         self.browser_connection = None
         self.session = None
-        self.workflow = None
+        workflow, self.workflow = self.workflow, None
+        if workflow is not None:
+            try:
+                workflow.release_creator_tabs()
+            except Exception:
+                # The browser may already be gone. Always release the store lease.
+                pass
         if connection is not None:
             connection.close()
         elif session is not None:

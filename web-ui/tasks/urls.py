@@ -15,11 +15,6 @@ urlpatterns = [
     path("creator-data/", views.creator_data, name="creator-data"),
     path("imports/preview/", views.preview_import, name="import-preview"),
     path(
-        "imports/previews/<uuid:preview_id>/instructions/",
-        views.revise_import_preview,
-        name="import-preview-instructions",
-    ),
-    path(
         "imports/previews/<uuid:preview_id>/confirm/",
         views.confirm_import,
         name="import-confirm",

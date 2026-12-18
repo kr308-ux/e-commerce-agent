@@ -185,7 +185,8 @@ class CreatorContactTask(models.Model):
     error_message = models.TextField(blank=True)
     model_name = models.CharField(
         max_length=100,
-        default="deepseek/deepseek-v4-flash",
+        default="",
+        blank=True,
     )
     opencode_session_id = models.CharField(max_length=120, blank=True)
     active_process_id = models.PositiveIntegerField(null=True, blank=True)

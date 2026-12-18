@@ -298,8 +298,7 @@ select:focus {
   gap: 8px;
 }
 
-.import-sheet-field label,
-.instruction-form label {
+.import-sheet-field label {
   font-weight: 700;
 }
 
@@ -471,24 +470,6 @@ select:focus {
 .review-actions {
   margin-top: 22px;
   justify-content: flex-end;
-}
-
-.instruction-form {
-  display: grid;
-  margin-top: 18px;
-  padding: 18px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: #fafcfa;
-  gap: 10px;
-}
-
-.instruction-form textarea {
-  width: 100%;
-  padding: 12px 14px;
-  border: 1px solid var(--line-strong);
-  border-radius: 10px;
-  resize: vertical;
 }
 
 @media (max-width: 800px) {
@@ -1442,14 +1423,6 @@ button {
   letter-spacing: -0.02em;
   flex: 0 0 auto;
   place-items: center;
-}
-
-.logo-opencode {
-  background: #202b25;
-}
-
-.logo-deepseek {
-  background: #4b65df;
 }
 
 .logo-mcp {

@@ -7,11 +7,18 @@ from contextlib import redirect_stdout
 from unittest.mock import MagicMock, Mock, patch
 
 from ziniao_automation.accepted_card_runner import main
+from ziniao_automation.errors import ZiniaoWorkflowError
 from ziniao_automation.actions.creator_contact import WorkflowStepResult
 
 
 class AcceptedCardRunnerTests(unittest.TestCase):
     def test_batch_uses_one_connection_and_one_project_page(self) -> None:
+        self._check_batch(False)
+
+    def test_reopens_once_before_send_and_rechecks_membership(self):
+        self._check_batch(True)
+
+    def _check_batch(self, blocked):
         driver = Mock()
         session = Mock(driver=driver)
         connection = MagicMock(
@@ -92,6 +99,12 @@ class AcceptedCardRunnerTests(unittest.TestCase):
             )
             for _index in (1, 2)
         ]
+        if blocked:
+            checks = list(workflow.verify_creator_membership.side_effect)
+            workflow.verify_creator_membership.side_effect = checks + [checks[-1]]
+            chats = list(workflow.open_creator_chat.side_effect)
+            chats.insert(1, ZiniaoWorkflowError("聊天窗口遮挡"))
+            workflow.open_creator_chat.side_effect = chats
         output = io.StringIO()
 
         with (
@@ -126,21 +139,19 @@ class AcceptedCardRunnerTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertEqual(len(payload["results"]), 2)
         self.assertEqual(connect.call_count, 1)
-        workflow.open_project_accepted_creators.assert_called_once()
-        self.assertEqual(
-            workflow.verify_creator_membership.call_count,
-            2,
-        )
-        self.assertEqual(workflow.open_creator_chat.call_count, 2)
+        self.assertEqual(workflow.open_project_accepted_creators.call_count, 1 + blocked)
+        self.assertEqual(payload["projectOpenCount"], 1 + blocked)
+        self.assertEqual(workflow.verify_creator_membership.call_count, 2 + blocked)
+        self.assertEqual(workflow.open_creator_chat.call_count, 2 + blocked)
         self.assertEqual(
             workflow.send_collaboration_card.call_count,
             2,
         )
-        self.assertEqual(workflow.close_chat_drawer.call_count, 2)
+        workflow.close_chat_drawer.assert_not_called()
         self.assertEqual(payload["connectionMode"], "reused")
         self.assertTrue(
             all(
-                result["chatDrawerClosed"] is True
+                result["chatDrawerClosed"] is False
                 for result in payload["results"]
             )
         )

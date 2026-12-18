@@ -262,7 +262,6 @@ def dashboard(request: HttpRequest) -> HttpResponse:
                 task.invitation_id_snapshot = (
                     invitation.external_invitation_id
                 )
-                task.model_name = settings.DOM_FALLBACK_MODEL
                 task.confirm_send_greeting = True
                 task.confirm_send_invitation = True
                 task.confirm_send_card = True

@@ -48,7 +48,6 @@
     id="import-create"
     data-import-workbench
     data-preview-url="{% url 'tasks:import-preview' %}"
-    data-instruction-url-template="/imports/previews/__PREVIEW_ID__/instructions/"
     data-confirm-url-template="/imports/previews/__PREVIEW_ID__/confirm/"
 >
     <div class="panel-heading">
@@ -72,7 +71,7 @@
             <p>确认前文件和预览只存在内存中，约 {{ preview_ttl_minutes }} 分钟后自动失效；页面刷新后需要重新选择文件。</p>
         </div>
         <div class="form-footer">
-            <p>初次识别使用确定性规则；修正预览使用 {{ import_rule_model }}。</p>
+            <p>请核对系统识别的字段和转换结果后再确认导入。</p>
             <button class="create-button" type="submit" data-preview-submit>生成预览 <span>→</span></button>
         </div>
     </form>
@@ -102,26 +101,9 @@
                 <small>可以修改名称；文件扩展名需与上传文件一致。</small>
             </label>
             <div class="review-actions">
-                <button class="secondary-button" type="button" data-toggle-instruction>转换结果不正确</button>
                 <button class="create-button" type="button" data-confirm-import>保存到数据库 <span>→</span></button>
             </div>
         </div>
-
-        <form class="instruction-form" data-instruction-form hidden>
-            <label for="import-instruction">请描述表格应该如何转换</label>
-            <textarea
-                id="import-instruction"
-                name="instruction"
-                rows="4"
-                maxlength="2000"
-                placeholder="例如：UID 才是达人 ID；联系方式列只提取邮箱；30D GMV 不需要保存。"
-                required
-            ></textarea>
-            <div class="form-footer">
-                <p>只发送表头和少量样本给大模型，不发送完整文件。</p>
-                <button class="create-button compact" type="submit">使用 V4 Pro 重新生成预览</button>
-            </div>
-        </form>
 
         <div class="mapping-layout">
             <div class="mapping-card">

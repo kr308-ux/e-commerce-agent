@@ -101,16 +101,7 @@ if (-not $CurrentZiniao -or -not (Test-Path -LiteralPath $CurrentZiniao)) {
     }
 }
 
-$OpenCode = Join-Path $AppHome "runtime\opencode\opencode.exe"
-if (-not (Test-Path -LiteralPath $OpenCode -PathType Leaf)) {
-    throw "发布包不完整：未找到已校验的 OpenCode 运行时。"
-}
-& $OpenCode --version | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "OpenCode 运行时检查失败，退出代码：$LASTEXITCODE"
-}
-
-Write-Host "即将打开本机配置文件。请填写紫鸟、DeepSeek 和 Gmail 配置后保存关闭。"
+Write-Host "即将打开本机配置文件。请填写紫鸟和 Gmail 配置后保存关闭。"
 Start-Process -FilePath "notepad.exe" -ArgumentList "`"$EnvFile`"" -Wait
 
 & $Executable --internal-manage migrate --noinput

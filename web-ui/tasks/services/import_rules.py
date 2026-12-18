@@ -189,7 +189,7 @@ def build_initial_rule(
     )
     if creator_id_column is None:
         creator_id_column = 0
-        warnings.append("未能可靠识别达人 ID 列，请检查预览并使用自然语言修正。")
+        warnings.append("未能可靠识别达人 ID 列，请将对应列的表头改为“达人 ID”后重新上传。")
 
     nickname_column = next(
         (index for index, value in enumerate(normalized) if value in NICKNAME_ALIASES),

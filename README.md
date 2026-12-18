@@ -8,14 +8,13 @@
 
 1. Django 在请求内存中读取文件并生成前 20 行预览；
 2. 确定性规则识别表头、达人 ID、昵称、邮箱和任意周期销售额；
-3. 用户可使用自然语言要求 DeepSeek V4 Pro 修正转换规则；
-4. 预览阶段不创建数据库任务、不写入达人表，也不保存原始文件；
-5. 用户确认时重新提交同一文件，后端校验 SHA-256；
-6. 独立 `run_import_worker` 使用已锁定规则处理完整文件；
-7. Worker 写入达人、销售额快照、批次关系和行级错误后删除临时文件。
+3. 预览阶段不创建数据库任务、不写入达人表，也不保存原始文件；
+4. 用户确认时重新提交同一文件，后端校验 SHA-256；
+5. 独立 `run_import_worker` 使用已锁定规则处理完整文件；
+6. Worker 写入达人、销售额快照、批次关系和行级错误后删除临时文件。
 
 预览规则和文件保存在进程内存中并带过期时间。页面刷新、Django 重启或预览过期后，
-用户需要重新选择文件。大模型只接收表头和少量样本，不接收完整文件或服务器路径。
+用户需要重新选择文件。如需修改字段映射，请调整源文件表头后重新上传。
 
 ## 数据模型
 
@@ -23,7 +22,7 @@
 - `tasks_importtask`：用户确认后的导入批次和统计；
 - `tasks_importtaskcreator`：导入批次包含的达人；
 - `tasks_creatorsalesmetric`：任意周期销售额历史快照；
-- `tasks_importruleversion`：确认后保存的系统及 AI 规则版本；
+- `tasks_importruleversion`：确认后保存的导入规则版本；
 - `tasks_importrowerror`：不含原始行数据的错误记录；
 - `tasks_importlog`：脱敏导入日志。
 
@@ -37,7 +36,11 @@
 倒序排名，或从列表手动勾选；三种方式都会排除当前店铺已经联系的 `creator_id`。
 点击“创建联系任务”即授权并执行完整联系流程。
 
-紫鸟自动化仍使用官方本地 WebDriver 接口完成招呼语、定向合作邀请和合作卡片流程。
+工作台先在查找达人页精确匹配账号，点击对应行的邀请，在弹窗中核对项目名称和 ID 后提交。
+整批邀请结束后，系统只进入一次指定项目详情页，在同一会话内逐个核实达人并打开内嵌聊天。
+合作卡片验收通过后发送招呼语，逐人保存结果。切换时如有遮挡，仅使用语义明确的收起按钮。
+不点击“在新标签页中打开聊天”，也不以关闭聊天窗口作为发送成功的条件。
+登录失效时结束任务，重新登录后需要手动重试。发送结果不明确时先人工复核。
 `creator_id` 会原样作为紫鸟搜索标识；任务创建时冻结候选达人和所有远端操作授权。
 
 详细自动化边界见 `ziniao-automation/README.md`。
@@ -73,11 +76,6 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1
 复制 `.env.example` 后至少配置：
 
 ```dotenv
-DEEPSEEK_API_KEY=
-DEEPSEEK_MODEL=deepseek/deepseek-v4-flash
-IMPORT_RULE_MODEL=deepseek/deepseek-v4-flash
-DOM_FALLBACK_MODEL=deepseek/deepseek-v4-flash
-
 ZINIAO_COMPANY=
 ZINIAO_USERNAME=
 ZINIAO_PASSWORD=
@@ -87,19 +85,10 @@ GMAIL_ADDRESS=
 GMAIL_APP_PASSWORD=
 ```
 
-导入规则修正和联系达人的定位自愈共用 `DEEPSEEK_API_KEY`。联系任务正常路径由
-确定性状态机执行，不逐步调用大模型。可恢复步骤第一次失败后先恢复上一成功检查点，
-再由状态机执行一次；第二次仍失败时，才先从 CDP Accessibility Tree 经本地规则
-筛出少量候选，AX 无法确认时再用裁剪后的可交互 DOM 补充候选。
-`DOM_FALLBACK_MODEL`（默认 `deepseek/deepseek-v4-flash`）只能返回当前
-快照中的 `candidateId`，CSS/XPath 由本地生成并通过唯一、可见、可用校验。
-交互成功后定位器写入 `ZINIAO_ADAPTIVE_LOCATOR_PATH`，同一页面目标最多保留 3 条，
-下次与固定定位器一起在完整等待窗口内按成功率和新鲜度轮询；渲染期间的临时 miss
-不扣分，只有完整超时后每条缓存定位器才记录一次结构失败。运行日志按上海时区写入
-`logs/YYYY-MM-DD/regular/` 和 `logs/YYYY-MM-DD/model/`；常规点击前随机等待
+达人联系通过固定定位器和本地缓存定位页面元素。可恢复步骤失败后，从上一检查点重试一次。
+运行日志按上海时区写入 `logs/YYYY-MM-DD/regular/`。常规点击前随机等待
 1–2 秒，最终确认邀请按钮点击前固定等待 3 秒。普通页面刷新前随机等待 5–8 秒；
-第 8 步已打开定向合作但缺少“发送其他邀请开展合作”时固定等待 3 秒且只刷新一次。
-表格预览修正规则从 `IMPORT_RULE_MODEL` 读取。
+正式建联保留紫鸟会话，按批监测搜索页内存。
 
 ## Windows 无源码发布包
 
@@ -108,16 +97,14 @@ GitHub Actions 的 `Build Windows release` 工作流会在官方 Windows x64 Run
 1. 运行全部离线测试；
 2. 使用 PyInstaller one-folder 构建 `EcommerceAgent.exe`；
 3. 对冻结程序执行迁移、Django 检查和五服务 Supervisor smoke test；
-4. 从 OpenCode 官方 Release 下载固定的 Windows x64 CLI 并校验 SHA-256；
-5. 扫描并拒绝项目 `.py`、`.env`、数据库、日志、测试和开发机路径；
-6. 上传 `EcommerceAgent-Windows-x64-<version>.zip` 与 `SHA256SUMS.txt`。
+4. 扫描并拒绝项目 `.py`、`.env`、数据库、日志、测试和开发机路径；
+5. 上传 `EcommerceAgent-Windows-x64-<version>.zip` 与 `SHA256SUMS.txt`。
 
 在 GitHub 仓库的 **Actions → Build Windows release → Run workflow** 中选择 `dev`
 分支并填写版本号即可手动构建。客户机无需安装 Python、Node.js、Git 或编译工具；下载后
 只需解压、安装紫鸟、双击 `首次配置.cmd`，再双击 `启动系统.cmd`。
 
-发布包内捆绑 OpenCode CLI 1.18.10，来源为官方 Release，构建时核验固定 SHA-256，
-并附带 MIT License。业务密钥不会进入 Actions 或发布包，只写入客户机本地 `.env`。
+业务密钥不会进入 Actions 或发布包，只写入客户机本地 `.env`。
 
 ## 启动
 
@@ -200,7 +187,6 @@ git diff --check
 - 确认前文件只保留在内存；
 - 确认后的源文件只进入私有临时目录，终态后删除；
 - 无关列、完整原始行和原始文件不写数据库；
-- 大模型只能返回通过 Schema 和业务校验的白名单规则；
 - 日志不得保存密钥、密码、Cookie、完整源数据或服务器文件路径。
 - SQLite 默认使用 WAL 以改善本地读写并发，但仍只有一个 writer；系统只启动一个
   联系 Worker 和一个串行邮件 Worker，并对安全的纯数据库领取操作做有限锁重试。

@@ -77,6 +77,7 @@ class BrowserMemoryGuardTests(SimpleTestCase):
         return BrowserMemoryGuard(
             settings=settings,
             connector=lambda _settings, _store_id: next(iterator),
+            simulation_recycle=True,
         )
 
     def test_recycles_after_two_creators(self):
@@ -209,3 +210,14 @@ class BrowserMemoryGuardTests(SimpleTestCase):
         evidence = self._guard(connection).after_creator("store-1", force_recycle=True)
         self.assertIn("CREATOR_WORKFLOW_FAILED", evidence["recycleReason"])
         self.assertTrue(connection.session.shutdown_called)
+
+    def test_resident_40_creators_and_failures_keep_browser(self):
+        guard = BrowserMemoryGuard(settings=self._guard().settings, connector=Mock())
+        connection = _Connection(701)
+        for index in range(40):
+            result = guard.after_creator("store-1", connection=connection,
+                                         force_recycle=index % 3 == 0)
+            self.assertFalse(result["recycled"])
+            self.assertTrue(result["memoryPressure"])
+        self.assertFalse(connection.session.shutdown_called)
+        self.assertEqual(connection.cache.invalidated, [])

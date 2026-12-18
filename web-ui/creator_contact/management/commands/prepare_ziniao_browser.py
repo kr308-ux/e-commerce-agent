@@ -34,6 +34,11 @@ class Command(BaseCommand):
         ziniao_settings = None
         try:
             ziniao_settings = ZiniaoSettings.from_env()
+            from creator_contact.services.browser_status import browser_readiness
+            existing = browser_readiness(store_id)
+            if existing["ready"] and not existing["currentUrl"]:
+                self.stdout.write("复用已连接的紫鸟店铺工作页。")
+                return
 
             def wait_for_user_login(login_url: str) -> None:
                 status_payload = waiting_for_login_status(

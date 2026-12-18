@@ -35,7 +35,6 @@ foreach ($Directory in @(
     "storage",
     "logs",
     "temporary",
-    "runtime\opencode",
     "tools"
 )) {
     New-Item -ItemType Directory -Path (Join-Path $ApplicationHome $Directory) -Force |
@@ -77,17 +76,6 @@ foreach ($ToolName in @("first-config.ps1", "stop-system.ps1")) {
     }
 }
 
-$OpenCodeExecutable = Get-ChildItem `
-    -LiteralPath (Join-Path $RepositoryRoot "build\opencode\extracted") `
-    -Filter "opencode.exe" -File -Recurse |
-    Select-Object -First 1
-if (-not $OpenCodeExecutable) {
-    throw "未找到已校验的 OpenCode Windows x64 可执行文件。"
-}
-Copy-Item -LiteralPath $OpenCodeExecutable.FullName `
-    -Destination (Join-Path $ApplicationHome "runtime\opencode\opencode.exe")
-Copy-Item -LiteralPath (Join-Path $RepositoryRoot "packaging\third-party\opencode-LICENSE.txt") `
-    -Destination (Join-Path $ApplicationHome "runtime\opencode\LICENSE.txt")
 
 $Commit = (git -C $RepositoryRoot rev-parse HEAD).Trim()
 $PythonVersion = (python --version 2>&1).Trim()
@@ -98,8 +86,6 @@ $PyInstallerVersion = (python -m PyInstaller --version 2>&1).Trim()
     "Git commit: $Commit",
     "Python: $PythonVersion",
     "PyInstaller: $PyInstallerVersion",
-    "OpenCode: 1.18.10",
-    "OpenCode archive SHA-256: b1d85ce5211bfefbc2b4940a19e1639fc75cb87ff82eb79806ffb84b01dd1482",
     "Built at UTC: $([DateTime]::UtcNow.ToString('o'))"
 ) | Set-Content -LiteralPath (Join-Path $ApplicationHome "BUILD-INFO.txt") -Encoding UTF8
 

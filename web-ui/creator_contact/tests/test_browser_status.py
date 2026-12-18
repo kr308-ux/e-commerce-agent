@@ -172,3 +172,13 @@ class BrowserReadinessTests(SimpleTestCase):
         self.assertEqual(status["status"], "waiting_for_login")
         self.assertEqual(status["statusLabel"], "等待登录或验证码")
         self.assertEqual(status["debuggingPort"], 9222)
+
+    def test_login_overrides_stale_home(self):
+        with override_settings(ZINIAO_BROWSER_STATUS_PATH=self.status_path), patch(
+            "creator_contact.services.browser_status._live_pages",
+            return_value=[{"type":"page","url":"https://seller-us.tiktok.com/homepage"},
+                          {"type":"page","url":"https://seller.tiktokshopglobalselling.com/account/login"}]
+        ):
+            result = browser_readiness("store-1")
+        self.assertFalse(result["ready"])
+        self.assertEqual(result["status"], "waiting_for_login")

@@ -46,8 +46,6 @@
     const previewButton = workbench.querySelector("[data-preview-submit]");
     const confirmButton = workbench.querySelector("[data-confirm-import]");
     const savedFileNameInput = workbench.querySelector("[data-saved-file-name]");
-    const instructionToggle = workbench.querySelector("[data-toggle-instruction]");
-    const instructionForm = workbench.querySelector("[data-instruction-form]");
     const originalTable = workbench.querySelector("[data-original-table]");
     const convertedTable = workbench.querySelector("[data-converted-table]");
     const mappings = workbench.querySelector("[data-field-mappings]");
@@ -274,7 +272,6 @@
       previewPanel.hidden = true;
       sheetField.hidden = true;
       sheetSelect.replaceChildren();
-      instructionForm.hidden = true;
       if (savedFileNameInput) savedFileNameInput.value = "";
       if (fileInput.files?.length) {
         setMessage("正在读取文件并生成预览…", "info");
@@ -288,51 +285,6 @@
       if (sheetSelect.value && fileInput?.files?.length) {
         setMessage("正在读取所选 Sheet 并生成预览…", "info");
         uploadForm.requestSubmit();
-      }
-    });
-
-    instructionToggle?.addEventListener("click", () => {
-      instructionForm.hidden = !instructionForm.hidden;
-      if (!instructionForm.hidden) {
-        instructionForm.querySelector("textarea")?.focus();
-      }
-    });
-
-    instructionForm?.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      if (!currentPreview) return;
-      const submit = instructionForm.querySelector("button[type=submit]");
-      const instruction = instructionForm.querySelector("textarea")?.value?.trim();
-      if (!instruction) {
-        setMessage("请先填写转换修改要求。", "error");
-        return;
-      }
-      const data = new FormData();
-      data.append("instruction", instruction);
-      setBusy(submit, true, "V4 Pro 正在理解…");
-      setMessage("");
-      try {
-        const url = endpointFor(
-          workbench.dataset.instructionUrlTemplate,
-          currentPreview.previewId
-        );
-        const response = await fetch(url, {
-          method: "POST",
-          body: data,
-          headers: { "X-CSRFToken": csrfToken },
-        });
-        const payload = await readJsonResponse(response, "重新生成预览失败");
-        if (!response.ok || !payload.success) {
-          throw new Error(payload.error || "重新生成预览失败。");
-        }
-        renderPreview(payload);
-        instructionForm.querySelector("textarea").value = "";
-        instructionForm.hidden = true;
-        setMessage("已使用 V4 Pro 生成新规则，请再次审阅。", "success");
-      } catch (error) {
-        setMessage(error.message || "重新生成预览失败。", "error");
-      } finally {
-        setBusy(submit, false);
       }
     });
 

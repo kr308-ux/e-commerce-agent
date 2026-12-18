@@ -24,6 +24,8 @@ from selenium.webdriver.remote.webdriver import WebDriver
 from selenium.webdriver.remote.webelement import WebElement
 from selenium.webdriver.support.ui import WebDriverWait
 
+from .page_probe import center_is_clear, on_page_change, page_diagnostic
+
 from ..errors import ZiniaoWorkflowError
 
 
@@ -380,11 +382,13 @@ class TargetCollaborationSync:
             return WebDriverWait(
                 self.driver,
                 timeout_seconds or self.timeout_seconds,
-                poll_frequency=0.25,
+                poll_frequency=0.05,
                 ignored_exceptions=(StaleElementReferenceException,),
-            ).until(condition)
+            ).until(on_page_change(condition))
+        except ZiniaoWorkflowError:
+            raise
         except Exception as error:
-            raise ZiniaoWorkflowError(message) from error
+            raise ZiniaoWorkflowError(message + page_diagnostic(self.driver)) from error
 
     def _wait_for_document(self) -> None:
         self._wait(
@@ -417,7 +421,9 @@ class TargetCollaborationSync:
         try:
             element.click()
         except ElementClickInterceptedException:
-            self.driver.execute_script("arguments[0].click();", element)
+            self._wait(lambda d: center_is_clear(d, element),
+                       message="导航控件被遮挡，已停止点击。", timeout_seconds=3)
+            element.click()
 
     def _click_navigation_in_current_tab(self, element: WebElement) -> None:
         """Click a read-only link while reusing the current browser tab."""
@@ -451,8 +457,8 @@ class TargetCollaborationSync:
         return (
             parsed.scheme in {"http", "https"}
             and TargetCollaborationSync._is_trusted_shop_host(host)
-            and host.startswith("affiliate.")
-            and parsed.path.rstrip("/") == TARGET_INVITATION_PATH
+            and host.startswith(("affiliate.", "seller.", "shop."))
+            and parsed.path.rstrip("/").lower() == TARGET_INVITATION_PATH
         )
 
     @staticmethod
@@ -469,15 +475,17 @@ class TargetCollaborationSync:
     def _affiliate_url_rank(cls, url: str) -> int:
         parsed = urlparse(str(url or ""))
         host = (parsed.hostname or "").lower()
-        path = parsed.path.rstrip("/").lower()
         if (
             parsed.scheme not in {"http", "https"}
             or not cls._is_trusted_shop_host(host)
         ):
             return 0
+        if cls._is_target_url(url):
+            return 500
+        if (host.startswith(("seller.", "shop.")) and parsed.path.rstrip("/") == "/affiliate/creator"
+                and parse_qs(parsed.query).get("shop_id")):
+            return 350
         if host.startswith("affiliate."):
-            if path == TARGET_INVITATION_PATH:
-                return 500
             query = parse_qs(parsed.query)
             if str((query.get("shop_id") or [""])[0]).strip():
                 return 450
@@ -798,8 +806,7 @@ class TargetCollaborationSync:
         return self._wait(
             lambda _driver: self._affiliate_window() or False,
             message=(
-                "从店铺首页进入联盟页面失败：导航未到达"
-                " affiliate.* 联盟中心。"
+                "从店铺首页进入联盟页面失败：未识别到联盟中心或定向合作列表。"
             ),
         )
 
@@ -808,7 +815,11 @@ class TargetCollaborationSync:
         parsed = urlparse(current_url)
         host = (parsed.hostname or "").lower()
         if (
-            not host.startswith("affiliate.")
+            not (host.startswith("affiliate.") or (
+                host.startswith(("seller.", "shop."))
+                and parsed.path.rstrip("/") in {"/affiliate/creator", TARGET_INVITATION_PATH}
+            ))
+            or parsed.scheme != "https"
             or not TargetCollaborationSync._is_trusted_shop_host(host)
         ):
             return ""
@@ -928,7 +939,10 @@ class TargetCollaborationSync:
             time.sleep(round(random.uniform(5.0, 8.0), 3))
             self.driver.refresh()
             self._wait_for_document()
-            return self.driver.current_url
+            return self._wait(
+                lambda driver: driver.current_url if self._is_target_url(driver.current_url) else False,
+                message="刷新后未返回定向合作列表，请检查登录状态和当前店铺。",
+            )
 
         if (
             self._affiliate_window() is None
@@ -939,9 +953,16 @@ class TargetCollaborationSync:
                 "店铺页或联盟页面。"
             )
 
+        # A seller-side SPA can navigate directly to the list, skipping the bridge.
+        if self._is_target_url(self.driver.current_url):
+            self._wait_for_document()
+            if self._is_target_url(self.driver.current_url):
+                return self.driver.current_url
         direct_url = self._direct_target_url(self.driver.current_url)
         if direct_url:
             self.driver.get(direct_url)
+            self._wait(lambda driver: self._is_target_url(driver.current_url),
+                       message="进入定向合作列表后路由未就绪。")
         else:
             card = self._wait(
                 lambda _driver: self._landing_target_card() or False,
@@ -990,11 +1011,56 @@ class TargetCollaborationSync:
             or "active" in (tab.get_attribute("class") or "").lower()
         )
 
+    def _status_filter(self):
+        controls = []
+        for box in self.driver.find_elements(
+            By.CSS_SELECTOR, ".core-tabs-content-item-active [role='combobox']"
+        ):
+            if not self._visible(box):
+                continue
+            labels = box.find_elements(By.CSS_SELECTOR, ".core-select-prefix")
+            if any(label.text.strip().casefold() in {"状态", "status"} for label in labels):
+                controls.append(box)
+        if len(controls) > 1:
+            raise ZiniaoWorkflowError("多个可见状态筛选框，无法确定邀请列表。")
+        return controls[0] if controls else None
+
+    @staticmethod
+    def _progress_selected(box):
+        values = box.find_elements(By.CSS_SELECTOR, ".core-select-view-value")
+        return len(values) == 1 and values[0].text.strip().casefold() in {"进行中", "in progress"}
+
+    def _progress_option(self):
+        box = self._status_filter()
+        popup = box and box.get_attribute("aria-controls")
+        if not popup:
+            return False
+        options = [
+            option for root in self.driver.find_elements(By.ID, popup)
+            for option in root.find_elements(By.CSS_SELECTOR, "[role='option'], .core-select-option")
+            if self._visible(option) and option.text.strip().casefold() in {"进行中", "in progress"}
+        ]
+        return options[0] if len(options) == 1 else False
+
     def activate_in_progress(self) -> None:
-        tab = self._wait(
-            lambda _driver: self._in_progress_tab() or False,
-            message="定向合作页未找到“进行中”页签。",
-        )
+        def control(driver):
+            if not self._is_target_url(driver.current_url):
+                return False
+            box = self._status_filter()
+            if box:
+                return ("filter", box)
+            tab = self._in_progress_tab()
+            return ("tab", tab) if tab else False
+
+        kind, tab = self._wait(control, message="定向合作页未找到状态筛选框或进行中页签。")
+        if kind == "filter":
+            if not self._progress_selected(tab):
+                self._click_read_only(tab)
+                option = self._wait(lambda _: self._progress_option(), message="未找到唯一的进行中选项。")
+                self._click_read_only(option)
+                self._wait(lambda _: (box := self._status_filter()) and self._progress_selected(box),
+                           message="状态筛选未切换到进行中。")
+            return
         if not self._tab_active(tab):
             self._click_read_only(tab)
         self._wait(
@@ -1041,11 +1107,25 @@ class TargetCollaborationSync:
         return None
 
     def _read_snapshot(self) -> _PageSnapshot:
+        if not self._is_target_url(self.driver.current_url):
+            raise ZiniaoWorkflowError("已离开定向合作列表。")
+        box = self._status_filter()
+        if box is not None:
+            if not self._progress_selected(box):
+                raise ZiniaoWorkflowError("当前状态不是进行中。")
+        else:
+            tab = self._in_progress_tab()
+            if not tab or not self._tab_active(tab):
+                raise ZiniaoWorkflowError("进行中页签未激活。")
         root = self._table_root()
         if root is None:
-            raise ZiniaoWorkflowError("“进行中”页签未显示邀请表格。")
+            raise ZiniaoWorkflowError("进行中列表未显示邀请表格。")
         value = self.driver.execute_script(_TABLE_SNAPSHOT_SCRIPT, root)
-        return _PageSnapshot.from_mapping(value)
+        snapshot = _PageSnapshot.from_mapping(value)
+        # React can update the filter label before replacing the previous rows.
+        if any(str(row.get("group_status", 1)) != "1" for row in snapshot.records):
+            raise ZiniaoWorkflowError("筛选条件已变化，邀请记录仍包含非进行中状态。")
+        return snapshot
 
     def _wait_for_ready_snapshot(self) -> _PageSnapshot:
         def ready_snapshot(_driver: WebDriver) -> _PageSnapshot | bool:
@@ -1257,7 +1337,7 @@ class TargetCollaborationSync:
                             time.sleep(
                                 round(random.uniform(1.0, 2.0), 3)
                             )
-                        self.driver.close()
+                            self.driver.close()
                     except Exception:
                         continue
                 remaining = set(self.driver.window_handles)

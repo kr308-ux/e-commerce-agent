@@ -254,38 +254,6 @@ class CreatorContactWorkflowTests(unittest.TestCase):
         element.click.assert_called_once_with()
         driver.execute_cdp_cmd.assert_not_called()
 
-    def test_click_commits_healed_locator_only_after_success(self) -> None:
-        driver = Mock()
-        element = Mock()
-        fallback = Mock()
-        workflow = CreatorContactWorkflow(
-            driver,
-            dom_fallback=fallback,
-        )
-
-        with patch.object(workflow, "_random_pause", return_value=1.0):
-            workflow._click(element)
-
-        element.click.assert_called_once_with()
-        fallback.record_interaction_success.assert_called_once_with(element)
-
-    def test_cache_write_failure_does_not_change_click_success(self) -> None:
-        driver = Mock()
-        element = Mock()
-        fallback = Mock()
-        fallback.record_interaction_success.side_effect = OSError(
-            "cache unavailable"
-        )
-        workflow = CreatorContactWorkflow(
-            driver,
-            dom_fallback=fallback,
-        )
-
-        with patch.object(workflow, "_random_pause", return_value=1.0):
-            workflow._click(element)
-
-        element.click.assert_called_once_with()
-
     def test_click_revalidates_target_after_random_wait(self) -> None:
         driver = Mock()
         element = Mock()
@@ -350,7 +318,7 @@ class CreatorContactWorkflowTests(unittest.TestCase):
     def test_creator_id_is_read_from_chat_url(self) -> None:
         self.assertEqual(
             CreatorContactWorkflow.creator_id_from_url(
-                "https://example.test/seller/im?"
+                "https://affiliate.tiktokshopglobalselling.com/seller/im?"
                 "creator_id=7493994012378827459&shop_region=US"
             ),
             "7493994012378827459",
@@ -364,7 +332,7 @@ class CreatorContactWorkflowTests(unittest.TestCase):
                 "https://example.test/connection/creator?shop_region=US"
             ),
             "cooperation-chat": (
-                "https://example.test/seller/im?"
+                "https://affiliate.tiktokshopglobalselling.com/seller/im?"
                 "creator_id=7494801498215254213"
             ),
         }
@@ -381,7 +349,7 @@ class CreatorContactWorkflowTests(unittest.TestCase):
             urls_before={
                 "creator-list": current_urls["creator-list"],
                 "cooperation-chat": (
-                    "https://example.test/seller/im?"
+                    "https://affiliate.tiktokshopglobalselling.com/seller/im?"
                     "creator_id=7493994012378827459"
                 ),
             },
@@ -397,7 +365,7 @@ class CreatorContactWorkflowTests(unittest.TestCase):
         driver = Mock()
         driver.window_handles = ["cooperation-chat"]
         target_url = (
-            "https://example.test/seller/im?"
+            "https://affiliate.tiktokshopglobalselling.com/seller/im?"
             "creator_id=7494801498215254213"
         )
         driver.switch_to.window.side_effect = (
@@ -594,7 +562,7 @@ class CreatorContactWorkflowTests(unittest.TestCase):
             "detail": (
                 "https://example.test/connection/creator/detail?cid=123"
             ),
-            "chat": "https://example.test/seller/im?creator_id=123",
+            "chat": "https://affiliate.tiktokshopglobalselling.com/seller/im?creator_id=123",
         }
         driver.window_handles = handles
 
@@ -619,6 +587,7 @@ class CreatorContactWorkflowTests(unittest.TestCase):
         workflow._creator_detail_handle = "detail"
         workflow._creator_detail_url = urls["detail"]
         workflow._chat_handle = "chat"
+        workflow._owned_tabs = {key: urls[key] for key in ("detail", "chat")}
 
         result = workflow.close_creator_tabs_keep_search()
 
@@ -1133,7 +1102,7 @@ class CreatorContactWorkflowTests(unittest.TestCase):
             **switch_state,
         }.get(name)
         fallback = Mock()
-        fallback.locate.return_value = ai_search_switch
+        fallback.locate_persisted.return_value = ai_search_switch
         workflow = CreatorContactWorkflow(
             driver,
             dom_fallback=fallback,
@@ -1149,47 +1118,13 @@ class CreatorContactWorkflowTests(unittest.TestCase):
 
         evidence = workflow._close_find_creators_obstruction()
 
-        fallback.locate.assert_called_once()
+        fallback.locate_persisted.assert_called_once()
         workflow._click.assert_called_once_with(ai_search_switch)
         self.assertEqual(
             evidence["findCreatorsObstructionLocatorSource"],
             "dom_fallback",
         )
         self.assertTrue(evidence["findCreatorsObstructionClosed"])
-
-    def test_first_clickable_uses_dom_fallback_only_after_timeout(
-        self,
-    ) -> None:
-        driver = Mock()
-        driver.find_elements.return_value = []
-        recovered = Mock()
-        fallback = Mock()
-        attempt = object()
-        fallback.begin_persisted_attempt.return_value = attempt
-        fallback.probe_persisted.return_value = None
-        fallback.locate.return_value = recovered
-        workflow = CreatorContactWorkflow(
-            driver,
-            dom_fallback=fallback,
-        )
-        workflow.set_model_fallback_enabled(True)
-        timeout_error = ZiniaoWorkflowError("未找到搜索框")
-        timeout_error.__cause__ = TimeoutException()
-        workflow._wait = Mock(side_effect=timeout_error)
-
-        result = workflow._first_clickable(
-            ((By.CSS_SELECTOR, "input.old-selector"),),
-            missing_message="未找到搜索框",
-        )
-
-        self.assertIs(result, recovered)
-        fallback.locate.assert_called_once()
-        fallback.finalize_persisted_timeout.assert_called_once_with(
-            attempt
-        )
-        self.assertFalse(
-            fallback.locate.call_args.kwargs["include_persisted"]
-        )
 
     def test_first_clickable_rechecks_original_selectors_after_fallback(
         self,
@@ -1202,12 +1137,10 @@ class CreatorContactWorkflowTests(unittest.TestCase):
         fallback = Mock()
         attempt = object()
         fallback.begin_persisted_attempt.return_value = attempt
-        fallback.locate.return_value = None
         workflow = CreatorContactWorkflow(
             driver,
             dom_fallback=fallback,
         )
-        workflow.set_model_fallback_enabled(True)
         timeout_error = ZiniaoWorkflowError("未出现精确候选")
         timeout_error.__cause__ = TimeoutException()
         workflow._wait = Mock(side_effect=timeout_error)
@@ -1219,7 +1152,6 @@ class CreatorContactWorkflowTests(unittest.TestCase):
         )
 
         self.assertIs(result, late_element)
-        fallback.locate.assert_called_once()
         fallback.finalize_persisted_timeout.assert_called_once_with(
             attempt
         )
@@ -1229,27 +1161,20 @@ class CreatorContactWorkflowTests(unittest.TestCase):
     ) -> None:
         driver = Mock()
         driver.find_elements.return_value = []
-        recovered = Mock()
         fallback = Mock()
         attempt = object()
         fallback.begin_persisted_attempt.return_value = attempt
         fallback.probe_persisted.return_value = None
-        fallback.locate.return_value = recovered
         workflow = CreatorContactWorkflow(
             driver,
             dom_fallback=fallback,
         )
-        workflow.set_model_fallback_enabled(True)
         driver_error = ZiniaoWorkflowError("浏览器连接中断")
         driver_error.__cause__ = RuntimeError("disconnected")
         workflow._wait = Mock(side_effect=driver_error)
 
-        result = workflow._first_clickable(
-            ((By.CSS_SELECTOR, "button.old"),),
-            missing_message="未找到发送按钮",
-        )
-
-        self.assertIs(result, recovered)
+        with self.assertRaisesRegex(ZiniaoWorkflowError, "浏览器连接中断"):
+            workflow._first_clickable(((By.CSS_SELECTOR, "button.old"),), missing_message="未找到发送按钮")
         fallback.finalize_persisted_timeout.assert_not_called()
 
     def test_first_clickable_polls_persisted_recipe_inside_wait(
@@ -1279,7 +1204,7 @@ class CreatorContactWorkflowTests(unittest.TestCase):
         workflow._wait.assert_called_once()
         fallback.probe_persisted.assert_called_once_with(driver, attempt)
         fallback.finalize_persisted_timeout.assert_not_called()
-        fallback.locate.assert_not_called()
+        fallback.locate_persisted.assert_not_called()
 
     def test_slow_persisted_recipe_render_is_not_finalized_as_failure(
         self,
@@ -1310,7 +1235,7 @@ class CreatorContactWorkflowTests(unittest.TestCase):
         self.assertIs(result, recovered)
         self.assertEqual(fallback.probe_persisted.call_count, 2)
         fallback.finalize_persisted_timeout.assert_not_called()
-        fallback.locate.assert_not_called()
+        fallback.locate_persisted.assert_not_called()
 
     def test_first_clickable_does_not_call_model_on_normal_path(
         self,
@@ -1332,7 +1257,7 @@ class CreatorContactWorkflowTests(unittest.TestCase):
         )
 
         self.assertIs(result, deterministic_element)
-        fallback.locate.assert_not_called()
+        fallback.locate_persisted.assert_not_called()
 
     def test_invitation_click_completes_without_waiting_for_panel_update(
         self,

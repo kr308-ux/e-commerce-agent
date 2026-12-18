@@ -200,6 +200,7 @@ class Command(BaseCommand):
         )
         guard = BrowserMemoryGuard(
             settings=ziniao_settings, connector=connect_reusable_store,
+            simulation_recycle=True,
         )
         run_details = {
             "recycleMode": recycle_mode,

@@ -104,7 +104,7 @@ class TargetCollaborationSyncTests(unittest.TestCase):
         self.assertIs(driver.execute_script.call_args.args[1], element)
         driver.switch_to.new_window.assert_not_called()
 
-    def test_sync_restores_original_tab_and_closes_temporary_tabs(
+    def test_sync_restores_original_tab_and_preserves_unrelated_tabs(
         self,
     ) -> None:
         driver = Mock()
@@ -122,7 +122,7 @@ class TargetCollaborationSyncTests(unittest.TestCase):
 
         self.assertEqual(result, [{"invitationGroupId": "1"}])
         driver.switch_to.window.assert_any_call("temporary")
-        driver.close.assert_called_once_with()
+        driver.close.assert_not_called()
         driver.switch_to.window.assert_called_with("original")
 
     def test_sync_waits_before_closing_temporary_target_tab(self) -> None:
@@ -167,11 +167,11 @@ class TargetCollaborationSyncTests(unittest.TestCase):
         sync._direct_target_url = Mock(
             return_value=(
                 "https://affiliate.tiktokshopglobalselling.com/"
-                "connection/target-invitation?shop_id=1"
+                "affiliate/collaboration/target-invitation?shop_id=1"
             )
         )
         sync._wait_for_document = Mock()
-        sync._is_target_url = Mock(return_value=True)
+        driver.get.side_effect = lambda url: setattr(driver, "current_url", url)
 
         sync.open_target_page()
 

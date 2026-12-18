@@ -29,7 +29,9 @@ from selenium.webdriver.remote.webdriver import WebDriver
 from selenium.webdriver.remote.webelement import WebElement
 from selenium.webdriver.support.ui import WebDriverWait
 
-from ..dom_fallback import DeepSeekDomFallback, is_dom_failure_message
+from .page_probe import center_is_clear, on_page_change, page_diagnostic
+
+from ..dom_fallback import LocalDomFallback
 from ..errors import ZiniaoWorkflowError
 from ..keyboard import replace_element_text
 
@@ -87,10 +89,16 @@ FIND_CREATORS_OBSTRUCTION_CLOSE_SELECTORS = (
             "div.flex.h-32.flex-none.items-center.gap-8 > div > button"
         ),
     ),
+    (
+        By.XPATH,
+        "//button[@role='switch' and @aria-checked='true']"
+        "[ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' opacity-100 ')]]"
+        "[ancestor::*[normalize-space(.)='AI 搜索' or normalize-space(.)='AI Search']]",
+    ),
 )
 
 FIND_CREATORS_SEARCH_SELECTORS = (
-    (By.CSS_SELECTOR, "input.core-input[type='text']"),
+    (By.CSS_SELECTOR, "input[placeholder*='达人'], input[aria-label*='达人'], input[placeholder*='creator' i], input[aria-label*='creator' i]"),
     (By.CSS_SELECTOR, "input[placeholder*='搜索姓名']"),
     (By.CSS_SELECTOR, "input[placeholder*='商品']"),
     (By.CSS_SELECTOR, "input[aria-label*='搜索姓名']"),
@@ -130,7 +138,7 @@ class CreatorContactWorkflow:
         driver: WebDriver,
         *,
         timeout_seconds: int = 30,
-        dom_fallback: DeepSeekDomFallback | None = None,
+        dom_fallback: LocalDomFallback | None = None,
         maximize_window: bool = True,
         background_mode: bool = False,
     ):
@@ -152,11 +160,11 @@ class CreatorContactWorkflow:
         self._collaboration_card_delivery_verified = False
         self._find_creators_handle: str | None = None
         self._find_creators_url: str | None = None
+        self._owned_tabs: dict[str, str] = {}
         self._creator_detail_handle: str | None = None
         self._creator_detail_url: str | None = None
         self._chat_handle: str | None = None
         self._cdp_click_recovery_count = 0
-        self._model_fallback_enabled = False
         self._target_collaboration_refresh_attempted = False
 
     def _wait(
@@ -170,11 +178,13 @@ class CreatorContactWorkflow:
             return WebDriverWait(
                 self.driver,
                 timeout_seconds or self.timeout_seconds,
-                poll_frequency=0.25,
+                poll_frequency=0.05,
                 ignored_exceptions=(StaleElementReferenceException,),
-            ).until(condition)
+            ).until(on_page_change(condition))
+        except ZiniaoWorkflowError:
+            raise
         except Exception as error:
-            raise ZiniaoWorkflowError(message) from error
+            raise ZiniaoWorkflowError(message + page_diagnostic(self.driver)) from error
 
     def _keep_window_background(self) -> None:
         """Minimize once, then respect the user's chosen window state."""
@@ -505,7 +515,8 @@ class CreatorContactWorkflow:
                         continue
                     raise
             try:
-                target.is_enabled()
+                if not target.is_enabled() or not target.is_displayed():
+                    raise StaleElementReferenceException("点击前元素已失效")
                 if validator is not None and not validator(target):
                     raise ZiniaoWorkflowError(validation_message)
                 self.driver.execute_script(
@@ -518,16 +529,14 @@ class CreatorContactWorkflow:
                 try:
                     target.click()
                 except ElementClickInterceptedException:
-                    self.driver.execute_script(
-                        "arguments[0].click();",
-                        target,
+                    self._wait(
+                        lambda d: center_is_clear(d, target),
+                        message="点击目标持续被遮挡，已停止操作。",
+                        timeout_seconds=3,
                     )
-                if self.dom_fallback is not None:
-                    try:
-                        self.dom_fallback.record_interaction_success(target)
-                    except Exception:
-                        # Persistence is an optimization, never action authority.
-                        pass
+                    if validator is not None and not validator(target):
+                        raise ZiniaoWorkflowError(validation_message)
+                    target.click()
                 return
             except StaleElementReferenceException as error:
                 last_stale = error
@@ -555,10 +564,6 @@ class CreatorContactWorkflow:
         self.driver.refresh()
         self._wait_for_document()
         return wait_seconds
-
-    def set_model_fallback_enabled(self, enabled: bool) -> None:
-        """Allow a live model call only in the explicit fallback state."""
-        self._model_fallback_enabled = bool(enabled)
 
     def recover_for_retry(self, tool_name: str) -> dict[str, Any]:
         """Restore the last verified browser checkpoint for one safe retry."""
@@ -649,6 +654,10 @@ class CreatorContactWorkflow:
         )
 
         def find(driver: WebDriver) -> WebElement | bool:
+            if selector_list == FIND_CREATORS_SEARCH_SELECTORS:
+                if not self._is_find_creators_list_url(driver.current_url):
+                    return False
+                return self._rank_search_input() or False
             for by, value in selector_list:
                 for element in driver.find_elements(by, value):
                     try:
@@ -672,49 +681,19 @@ class CreatorContactWorkflow:
                 timeout_seconds=timeout_seconds,
             )
         except ZiniaoWorkflowError as wait_error:
-            recovered: WebElement | None = None
-            if (
-                self.dom_fallback is not None
-                and self._model_fallback_enabled
-            ):
-                if isinstance(wait_error.__cause__, TimeoutException):
-                    self.dom_fallback.finalize_persisted_timeout(
-                        persisted_attempt
-                    )
-                recovered = self.dom_fallback.locate(
-                    self.driver,
-                    purpose=missing_message,
-                    attempted_selectors=selector_list,
-                    include_persisted=False,
-                )
+            if not isinstance(wait_error.__cause__, TimeoutException):
+                raise
+            if self.dom_fallback is not None:
+                self.dom_fallback.finalize_persisted_timeout(persisted_attempt)
             late_local_match = find(self.driver)
             if late_local_match is not False:
                 return late_local_match
-            if recovered is not None:
-                return recovered
             raise
 
     def consume_dom_fallback_events(self) -> list[dict[str, Any]]:
         if self.dom_fallback is None:
             return []
         return self.dom_fallback.consume_events()
-
-    def diagnose_dom_failure(
-        self,
-        *,
-        step_name: str,
-        error_message: str,
-    ) -> dict[str, Any]:
-        if (
-            self.dom_fallback is None
-            or not is_dom_failure_message(error_message)
-        ):
-            return {}
-        return self.dom_fallback.diagnose_failure(
-            self.driver,
-            step_name=step_name,
-            error_message=error_message,
-        )
 
     def _failure_evidence(self, step: int) -> dict[str, Any]:
         try:
@@ -780,51 +759,36 @@ class CreatorContactWorkflow:
         preferred_handles: Iterable[str] = (),
     ) -> str | bool:
         markers = tuple(marker.lower() for marker in url_markers)
+        def matches(url):
+            parsed = urlparse(url)
+            path = parsed.path.lower().rstrip("/")
+            if markers == ("/affiliate", "affiliate.tiktokshop"):
+                return self._store_page_priority(url) >= 2
+            return self._store_page_priority(url) > 0 and path in markers
+
         original_handle = self.driver.current_window_handle
         handles = list(self.driver.window_handles)
-        try:
-            current_url = self.driver.current_url
-            if any(marker in current_url.lower() for marker in markers):
-                return current_url
-        except Exception:
-            pass
+        if not preferred_handles and matches(self.driver.current_url):
+            return self.driver.current_url
         target_map = self._window_targets()
         ordered = [
             handle
             for handle in preferred_handles
             if handle in handles
         ]
-        ordered.extend(
-            handle
-            for handle in reversed(handles)
-            if handle not in ordered
-        )
-        inspected: set[str] = set()
-        for handle in ordered:
-            known_url = str(
-                (target_map.get(handle) or {}).get("url") or ""
-            )
-            if not known_url or not any(
-                marker in known_url.lower() for marker in markers
-            ):
+        # After a click, an unrelated old tab with the same path is not a destination.
+        if not preferred_handles:
+            ordered = list(reversed(handles))
+        for handle in dict.fromkeys(ordered):
+            known_url = (target_map.get(handle) or {}).get("url")
+            if not preferred_handles and known_url and not matches(known_url):
                 continue
             try:
                 self._switch_to_window(handle)
-                inspected.add(handle)
                 current_url = self.driver.current_url
-                if any(marker in current_url.lower() for marker in markers):
-                    return self.driver.current_url
-            except Exception:
-                continue
-        for handle in ordered:
-            if handle in inspected or handle in target_map:
-                continue
-            try:
-                self._switch_to_window(handle)
-                current_url = self.driver.current_url.lower()
-                if any(marker in current_url for marker in markers):
-                    return self.driver.current_url
-            except Exception:
+                if matches(current_url):
+                    return current_url
+            except WebDriverException:
                 continue
         if original_handle in self.driver.window_handles:
             self._switch_to_window(original_handle)
@@ -964,9 +928,7 @@ class CreatorContactWorkflow:
         candidates = [
             (handle, target)
             for handle, target in targets.items()
-            if self._is_find_creators_list_url(
-                str(target.get("url") or "")
-            )
+            if self._store_page_priority(target.get("url")) == 3
         ]
         if not candidates:
             return None
@@ -981,46 +943,34 @@ class CreatorContactWorkflow:
         )
         self._switch_to_window(selected_handle)
         selected_url = self.driver.current_url
-        selected_shop_id = str(
-            (parse_qs(urlparse(selected_url).query).get("shop_id") or [""])[0]
-        )
+        # Other search tabs may belong to the operator.
         duplicate_count = 0
-        for handle, target in candidates:
-            if handle == selected_handle:
-                continue
-            duplicate_url = str(target.get("url") or "")
-            duplicate_shop_id = str(
-                (
-                    parse_qs(urlparse(duplicate_url).query).get("shop_id")
-                    or [""]
-                )[0]
-            )
-            if (
-                selected_shop_id
-                and duplicate_shop_id != selected_shop_id
-            ):
-                continue
-            target_id = str(target.get("targetId") or "")
-            if not target_id:
-                continue
-            try:
-                closed = self.driver.execute_cdp_cmd(
-                    "Target.closeTarget",
-                    {"targetId": target_id},
-                )
-                if (
-                    not isinstance(closed, dict)
-                    or closed.get("success") is not False
-                ):
-                    duplicate_count += 1
-            except Exception:
-                continue
-        self._switch_to_window(selected_handle)
         return {
             "handle": selected_handle,
             "url": selected_url,
             "duplicateFindCreatorsTabsClosed": duplicate_count,
         }
+
+    def _rank_search_input(self):
+        candidates = self._visible_find_creators_search_inputs()
+        if not candidates:
+            candidates = [e for e in self.driver.find_elements(By.CSS_SELECTOR, "input.core-input[type='text']")
+                          if e.is_displayed() and e.is_enabled()]
+        ranked = []
+        for element in candidates:
+            if element.get_attribute("readonly") or element.get_attribute("aria-disabled") == "true":
+                continue
+            label = " ".join(str(element.get_attribute(k) or "") for k in ("placeholder", "aria-label")).casefold()
+            score = sum(weight for weight, words in (
+                (8, ("达人", "creator", "username", "姓名")),
+                (2, ("search", "搜索")),
+            ) if any(word in label for word in words))
+            ranked.append((score, element))
+        if not ranked:
+            return None
+        top = max(score for score, _ in ranked)
+        winners = [element for score, element in ranked if score == top]
+        return winners[0] if len(winners) == 1 else None
 
     def _visible_find_creators_search_inputs(self) -> list[WebElement]:
         visible: list[WebElement] = []
@@ -1096,8 +1046,7 @@ class CreatorContactWorkflow:
 
         if not (
             self._is_find_creators_list_url(started_url)
-            or "/affiliate" in started_url.lower()
-            or "affiliate.tiktokshop" in started_url.lower()
+            or self._store_page_priority(started_url) >= 2
         ):
             affiliate = self._first_clickable(
                 (
@@ -1129,9 +1078,8 @@ class CreatorContactWorkflow:
             try:
                 find_creators = self._first_clickable(
                     (
-                        (By.CSS_SELECTOR, 'a[href*="/connection/creator"]'),
-                        (By.CSS_SELECTOR, 'a[href*="/affiliate/creator"]'),
-                        (By.CSS_SELECTOR, 'a[href*="creator"]'),
+                        (By.CSS_SELECTOR, 'a[href$="/connection/creator"], a[href*="/connection/creator?"], a[href$="/affiliate/creator"], a[href*="/affiliate/creator?"]'),
+                        (By.CSS_SELECTOR, '[aria-label="Find creators" i], [aria-label="查找达人"], [aria-label="寻找达人"]'),
                         (
                             By.XPATH,
                             "//*[self::a or self::button or @role='link' "
@@ -1263,7 +1211,7 @@ class CreatorContactWorkflow:
                 ),
             }
         if element is None and self.dom_fallback is not None:
-            recovered = self.dom_fallback.locate(
+            recovered = self.dom_fallback.locate_persisted(
                 self.driver,
                 purpose=(
                     "关闭查找达人页面已开启的 AI 搜索开关，"
@@ -1567,6 +1515,7 @@ class CreatorContactWorkflow:
                 url_markers=CREATOR_DETAIL_PATHS,
                 failure_message="第 3 步失败：点击达人卡片后未进入详情页。",
             )
+            self._remember_new_tab(handles_before)
         except ZiniaoWorkflowError as error:
             evidence = self._failure_evidence(3)
             try:
@@ -1768,7 +1717,23 @@ class CreatorContactWorkflow:
             },
         )
 
+    @staticmethod
+    def _chat_route(url: str) -> bool:
+        parsed = urlparse(url)
+        return (
+            parsed.scheme == "https"
+            and (parsed.hostname or "").endswith((".tiktokshopglobalselling.com", ".tiktokglobalshop.com", ".tiktokshop.com", ".tiktok.com"))
+            and parsed.path.lower().rstrip("/") in {"/seller/im", "/affiliate/im"}
+        )
+
     def _chat_target_handle_visible(self, bare_handle: str) -> bool:
+        if urlparse(str(self.driver.current_url)).path.rstrip("/") == "/affiliate/im":
+            return any(
+                element.is_displayed() and element.text.strip().lstrip("@").casefold() == bare_handle.casefold()
+                for element in self.driver.find_elements(
+                    By.CSS_SELECTOR, "[class*='basicInfoContainer'] .text-overflow-single, .flex.flex-col.justify-center > .text-body-m-medium"
+                )
+            )
         for element in self.driver.find_elements(
             By.XPATH,
             "//*[contains(normalize-space(.), "
@@ -1807,9 +1772,7 @@ class CreatorContactWorkflow:
         known_chat_handles = [
             handle
             for handle in prioritized
-            if "/seller/im" in str(
-                (target_map.get(handle) or {}).get("url") or ""
-            ).lower()
+            if self._chat_route((target_map.get(handle) or {}).get("url") or "")
         ]
         unknown_handles = [
             handle
@@ -1824,9 +1787,8 @@ class CreatorContactWorkflow:
             try:
                 self._switch_to_window(handle)
                 current_url = self.driver.current_url
-                parsed = urlparse(current_url)
                 if (
-                    "/seller/im" not in parsed.path.lower()
+                    not self._chat_route(current_url)
                     or not self.creator_id_from_url(current_url).isdigit()
                     or not self._chat_target_handle_visible(bare_handle)
                 ):
@@ -1890,7 +1852,6 @@ class CreatorContactWorkflow:
             handle: str(target.get("url") or "")
             for handle, target in self._window_targets().items()
         }
-        source_handle = self.driver.current_window_handle
         source_url = self.driver.current_url
         self._click(launch_button)
 
@@ -1907,6 +1868,7 @@ class CreatorContactWorkflow:
                 ),
             )
             self._switch_to_window(str(launched_chat["handle"]))
+            self._remember_new_tab(handles_before)
             self._wait(
                 lambda driver: (
                     driver.current_url
@@ -1972,6 +1934,38 @@ class CreatorContactWorkflow:
             },
         )
 
+    def _remember_new_tab(self, before: set[str]) -> None:
+        handle = self.driver.current_window_handle
+        url = self.driver.current_url
+        if handle not in before and (
+            self._chat_route(url)
+            or (self._store_page_priority(url) and self._is_creator_detail_url(url))
+        ):
+            self._owned_tabs[handle] = url
+
+    def release_creator_tabs(self) -> int:
+        """Release only captured task destinations, including on early failure."""
+        if not self._owned_tabs:
+            return 0
+        closed = 0
+        search = self._find_creators_handle
+        for handle, url in list(self._owned_tabs.items()):
+            try:
+                handles = self.driver.window_handles
+                if handle == search or handle not in handles or len(handles) <= 1:
+                    continue
+                self._switch_to_window(handle)
+                if self.driver.current_url != url:
+                    continue
+                self.driver.close()
+                closed += 1
+                del self._owned_tabs[handle]
+            except WebDriverException:
+                continue
+        if search and search in self.driver.window_handles:
+            self._switch_to_window(search)
+        return closed
+
     def close_creator_tabs_keep_search(self) -> dict[str, Any]:
         """Close this creator's detail/chat tabs and return to Find Creators."""
         self._keep_window_background()
@@ -1989,22 +1983,8 @@ class CreatorContactWorkflow:
                 "达人标签清理失败：未找到已验收的“查找达人”标签页。"
             )
 
-        closed_count = 0
-        for handle in dict.fromkeys((detail_handle, chat_handle)):
-            if (
-                not handle
-                or handle == search_handle
-                or handle not in self.driver.window_handles
-            ):
-                continue
-            try:
-                self._switch_to_window(handle)
-                self.driver.close()
-                closed_count += 1
-            except Exception as error:
-                raise ZiniaoWorkflowError(
-                    "达人标签清理失败：详情页或聊天页未能关闭。"
-                ) from error
+        owned = set(self._owned_tabs)
+        closed_count = self.release_creator_tabs()
 
         self._switch_to_window(search_handle)
         current_url = self.driver.current_url
@@ -2020,6 +2000,7 @@ class CreatorContactWorkflow:
         remaining_handles = set(self.driver.window_handles)
         detail_target_gone = (
             not detail_handle
+            or detail_handle not in owned
             or (
                 detail_handle == search_handle
                 and self._is_find_creators_list_url(current_url)
@@ -2028,6 +2009,7 @@ class CreatorContactWorkflow:
         )
         chat_target_gone = (
             not chat_handle
+            or chat_handle not in owned
             or chat_handle == search_handle
             or chat_handle not in remaining_handles
         )
@@ -2139,7 +2121,7 @@ class CreatorContactWorkflow:
         _requested_handle, bare_handle = self.normalize_creator_handle(creator)
         current_url = self.driver.current_url
         parsed_creator_id = self.creator_id_from_url(current_url)
-        if "/seller/im" not in urlparse(current_url).path.lower():
+        if not self._chat_route(current_url):
             raise ZiniaoWorkflowError(
                 "聊天对象验收失败：当前页面不是 Cooperation Chat。"
             )
@@ -2837,6 +2819,9 @@ class CreatorContactWorkflow:
     ) -> WorkflowStepResult:
         """Step 10: select one exact invitation without submitting it."""
         recipient = self._require_verified_recipient(creator, creator_id)
+        return self._select_project(creator, invitation_name, invitation_group_id, recipient)
+
+    def _select_project(self, creator, invitation_name, invitation_group_id, recipient):
         if not self._invitation_dialog_verified:
             raise ZiniaoWorkflowError(
                 "第 10 步前置验收失败：邀请选择弹窗尚未验收。"
@@ -2888,6 +2873,8 @@ class CreatorContactWorkflow:
                 "第 10 步失败：目标邀请没有唯一单选框。"
             )
         radio = radios[0]
+        if not radio.is_enabled() or radio.get_attribute("aria-disabled") == "true":
+            raise ZiniaoWorkflowError("该合作方案不可选，请核实是否已邀请。")
         selected_before = self._radio_selected(radio)
         if not selected_before:
             try:

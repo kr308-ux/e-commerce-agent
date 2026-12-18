@@ -105,6 +105,7 @@ def run_task_subprocess(
     cwd: str | os.PathLike[str] | Path,
     env: Mapping[str, str],
     timeout: float,
+    on_line=None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a process while polling the task cancellation status."""
     audit_logger = JsonlAuditLogger(
@@ -157,11 +158,23 @@ def run_task_subprocess(
         raise RuntimeError(
             "无法持久化自动化子进程 PID，已停止进程以避免失控。"
         )
+    offset = 0
+
+    def consume(output):
+        nonlocal offset
+        if not on_line or not output:
+            return
+        data = output if isinstance(output, bytes) else output.encode()
+        while (end := data.find(b"\n", offset)) >= 0:
+            on_line(data[offset:end].decode(errors="replace"))
+            offset = end + 1
+
     deadline = time.monotonic() + timeout
     while True:
         if task_cancellation_requested(task_id):
             _terminate_process_tree(process)
             stdout, stderr = process.communicate()
+            consume(stdout)
             audit_logger.write(
                 "subprocess_finished",
                 status="CANCELLED",
@@ -186,6 +199,7 @@ def run_task_subprocess(
         if remaining <= 0:
             _terminate_process_tree(process)
             stdout, stderr = process.communicate()
+            consume(stdout)
             audit_logger.write(
                 "subprocess_finished",
                 status="TIMEOUT",
@@ -219,8 +233,19 @@ def run_task_subprocess(
             stdout, stderr = process.communicate(
                 timeout=min(POLL_INTERVAL_SECONDS, remaining)
             )
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as pending:
+            try:
+                consume(pending.output)
+            except Exception:
+                _terminate_process_tree(process)
+                _record_active_process(task_id, None, expected_process_id=process.pid)
+                raise
             continue
+        try:
+            consume(stdout)
+        except Exception:
+            _record_active_process(task_id, None, expected_process_id=process.pid)
+            raise
         completed = subprocess.CompletedProcess(
             args=list(command),
             returncode=process.returncode,

@@ -24,14 +24,12 @@ from .models import (
     ImportRuleVersion,
     ImportTask,
 )
-from .services.ai_rule_advisor import RuleAdvisorError
 from .services.import_runner import cleanup_task_source, save_confirmed_source
 from .services.outreach_records import build_outreach_records_context
 from .services.preview_service import (
     create_preview,
     preview_payload,
     preview_store,
-    revise_preview,
 )
 from .services.preview_store import PreviewExpiredError
 from .services.spreadsheet_reader import (
@@ -225,7 +223,6 @@ def creator_data(request: HttpRequest) -> HttpResponse:
         "max_file_size_mb": settings.IMPORT_MAX_FILE_SIZE_BYTES
         // (1024 * 1024),
         "preview_ttl_minutes": settings.IMPORT_PREVIEW_TTL_SECONDS // 60,
-        "import_rule_model": settings.IMPORT_RULE_MODEL,
     }
     return render(request, "tasks/creator_data.html", context)
 
@@ -262,29 +259,6 @@ def preview_import(request: HttpRequest) -> JsonResponse:
             status=500,
             code="PREVIEW_INTERNAL_ERROR",
         )
-
-
-@require_POST
-def revise_import_preview(
-    request: HttpRequest,
-    preview_id,
-) -> JsonResponse:
-    try:
-        state = revise_preview(
-            preview_id=str(preview_id),
-            instruction=str(request.POST.get("instruction") or ""),
-        )
-        return JsonResponse(preview_payload(state))
-    except PreviewExpiredError:
-        return _json_error(
-            "预览已过期，请重新选择文件。",
-            status=410,
-            code="PREVIEW_EXPIRED",
-        )
-    except RuleAdvisorError as error:
-        return _json_error(str(error), code="RULE_ADVISOR_FAILED")
-    except ValueError as error:
-        return _json_error(str(error), code="RULE_VALIDATION_FAILED")
 
 
 @require_POST
